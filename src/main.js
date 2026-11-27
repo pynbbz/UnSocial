@@ -519,13 +519,16 @@ app.whenReady().then(async () => {
   createTray();
   startFeedServer(store, {
     addFeed: (input) => addFeedCore(input),
+    reconfigureFeed: (oldUsername, oldPlatform, input) => reconfigureFeedCore(oldUsername, oldPlatform, input),
     saveCustomFeed: (data) => saveCustomFeedCore(data),
+    updateCustomFeed: (existingUsername, data) => updateCustomFeedCore(existingUsername, data),
     refreshFeed: (username, platform) => refreshFeedCore(username, platform),
     refreshAll: () => refreshAllCore(),
     checkPlatforms: () => checkAllPlatforms(),
     renameFeed: (username, platform, newAlias, filterKeywords, usesLogin) => renameFeedCore(username, platform, newAlias, filterKeywords, usesLogin),
     listTelegramChannels: () => listTelegramChannels(),
     confirmCustomLogin: (username) => confirmCustomLoginCore(username),
+    getNotifications: () => notificationLog,
   });
   startInternetMonitor();
   startStaleFeedMonitor();
@@ -1922,6 +1925,213 @@ ipcMain.handle('add-feed', async (_e, input) => {
   return await addFeedCore(input);
 });
 
+/**
+ * Re-do setup / reconfigure an existing feed in place without removing it.
+ * Preserves feedKey (so RSS reader subscriptions keep working), filterKeywords, and boosted flag.
+ */
+async function reconfigureFeedCore(oldUsername, oldPlatform, input) {
+  const origPlat = oldPlatform || 'instagram';
+  const existingFeeds = store.get('feeds');
+  const existingIdx = existingFeeds.findIndex(
+    (f) => f.username === oldUsername && (f.platform || 'instagram') === origPlat
+  );
+  if (existingIdx === -1) {
+    throw new Error('Feed not found');
+  }
+  const existing = existingFeeds[existingIdx];
+
+  let parsed;
+  const hasExplicitAlias = Boolean(typeof input === 'object' && input !== null && input.alias && String(input.alias).trim());
+  if (typeof input === 'object' && input !== null) {
+    const rawUrl = (input.targetUrl || input.fullUrl || input.url || '').trim();
+    if (input.platform === 'calendar') {
+      parsed = parseCalendarInput(input, { forceCalendar: true });
+    } else if (input.platform === 'reddit' || rawUrl.includes('reddit.com') || /^\/??(?:r|u|user)\//i.test(rawUrl)) {
+      const fromUrl = parseRedditInput(rawUrl) || {};
+      const username = input.username || fromUrl.username || 'r-reddit-feed';
+      const fullUrl = rawUrl || fromUrl.fullUrl || '';
+      parsed = {
+        ...fromUrl,
+        ...input,
+        platform: 'reddit',
+        username,
+        fullUrl,
+        alias: input.alias || fromUrl.alias || username,
+        feedKey: existing.feedKey || fromUrl.username || username.replace(/[^a-zA-Z0-9_-]/g, '-'),
+      };
+    } else if (input.platform && input.username) {
+      parsed = input;
+    } else {
+      parsed = parseProfileInput(rawUrl || input);
+      if (parsed && input.alias) parsed.alias = input.alias;
+    }
+  } else {
+    parsed = parseProfileInput(input);
+  }
+
+  if (!parsed) {
+    throw new Error('Invalid URL or username. Supported: Telegram, Reddit, Calendar (.ics / Google / Outlook), Instagram, Twitter/X, Facebook, LinkedIn, any website URL, or .txt URLs');
+  }
+
+  let { username, platform } = parsed;
+
+  // Custom websites get routed to the custom reconfigure wizard flow
+  if (platform === 'custom') {
+    return await handleReconfigureCustomFeed(oldUsername, origPlat, parsed.fullUrl);
+  }
+
+  // Duplicate check excluding the feed being reconfigured
+  if (existingFeeds.some((f, idx) => idx !== existingIdx && f.username === username && (f.platform || 'instagram') === platform)) {
+    throw new Error(`Already tracking ${parsed.alias || username} on ${platform}`);
+  }
+
+  let profileData;
+  if (platform === 'twitter') {
+    profileData = await scrapeTwitterProfile(username);
+  } else if (platform === 'facebook') {
+    profileData = await scrapeFacebookProfile(username, parsed.subTab, parsed.fullUrl);
+  } else if (platform === 'linkedin') {
+    profileData = await scrapeLinkedInProfile(username);
+  } else if (platform === 'txt') {
+    profileData = await scrapeTxtFile(parsed.fullUrl);
+  } else if (platform === 'reddit') {
+    profileData = await scrapeReddit(parsed.fullUrl);
+  } else if (platform === 'calendar') {
+    profileData = await scrapeCalendar(parsed, { feedDir: getFeedDir() });
+  } else if (platform === 'telegram') {
+    profileData = await scrapeTelegramChannel(parsed, {
+      telegramLoggedIn: Boolean(store.get('telegramLoggedIn')),
+    });
+    if (profileData && profileData.username && profileData.username !== username) {
+      username = profileData.username;
+      if (existingFeeds.some((f, idx) => idx !== existingIdx && f.username === username && (f.platform || 'instagram') === platform)) {
+        throw new Error(`Already tracking ${profileData.fullName || username} on Telegram`);
+      }
+    }
+  } else {
+    profileData = await scrapeInstagramProfile(username);
+  }
+
+  if (profileData.posts.length < 1) {
+    throw new Error(
+      platform === 'txt'
+        ? `Found no entries in ${parsed.fullUrl}. Make sure the file is a valid changelog.`
+        : platform === 'calendar'
+          ? `Found no events in calendar (${parsed.fullUrl}). Make sure the calendar has events and is publicly accessible.`
+          : platform === 'reddit'
+            ? `Found no posts for ${parsed.alias || username} on Reddit. Make sure the subreddit exists or check your search/sort options.`
+            : platform === 'telegram'
+              ? `Found no posts for ${parsed.alias || username} on Telegram. If this is a private channel, make sure you are logged into Telegram.`
+              : `Found no posts for @${username} on ${platform}. Make sure you are logged in and the profile is accessible.`
+    );
+  }
+
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.focus();
+
+  const isOrg = Boolean(username && typeof username === 'string' && (username.startsWith('company/') || username.startsWith('showcase/') || username.startsWith('school/')));
+  const isPrivateTg = platform === 'telegram' && Boolean(profileData.isPrivate ?? parsed.isPrivate ?? username.startsWith('c/'));
+  const profileUrls = {
+    twitter: `https://x.com/${username}`,
+    facebook: `https://www.facebook.com/${username}`,
+    instagram: `https://www.instagram.com/${username}/`,
+    linkedin: isOrg ? `https://www.linkedin.com/${username}` : `https://www.linkedin.com/in/${username}`,
+    txt: parsed.fullUrl || (typeof input === 'string' ? input : ''),
+    reddit: parsed.fullUrl || (typeof input === 'string' ? input : ''),
+    calendar: profileData.siteUrl || parsed.siteUrl || parsed.fullUrl || (typeof input === 'string' ? input : ''),
+    telegram: isPrivateTg
+      ? `https://t.me/${username}`
+      : `https://t.me/s/${username}`,
+  };
+
+  // Preserve the existing feedKey so RSS reader subscriptions never break
+  const feedKey = (existing.feedKey || existing.username)
+    .replace(/[^a-zA-Z0-9_-]/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '') || username.replace(/[^a-zA-Z0-9_-]/g, '-');
+
+  const realPosts = profileData.posts.filter(p => !p.timestampEstimated && p.timestamp);
+  const postsWithTs = realPosts.length > 0 ? realPosts : profileData.posts.filter(p => p.timestamp);
+  const latestPostDate = postsWithTs.length > 0
+    ? new Date(Math.max(...postsWithTs.map(p => new Date(p.timestamp).getTime()))).toISOString()
+    : null;
+
+  const resolvedAlias =
+    (hasExplicitAlias ? String(input.alias).trim() : null) ||
+    existing.alias ||
+    (platform === 'calendar' && profileData.fullName ? profileData.fullName : null) ||
+    parsed.alias ||
+    (platform === 'telegram' && isPrivateTg && profileData.fullName ? profileData.fullName : username);
+
+  const updatedEntry = {
+    url: profileUrls[platform] || profileUrls.instagram,
+    username,
+    feedKey,
+    platform,
+    isPrivate: platform === 'telegram' ? isPrivateTg : undefined,
+    chatId: platform === 'telegram' ? (profileData.chatId || parsed.chatId || null) : undefined,
+    calendarProvider: platform === 'calendar' ? (profileData.calendarProvider || parsed.calendarProvider || 'ics') : undefined,
+    calendarProviderLabel: platform === 'calendar' ? (profileData.calendarProviderLabel || parsed.calendarProviderLabel || 'Calendar') : undefined,
+    siteUrl: platform === 'calendar' ? (profileData.siteUrl || parsed.siteUrl || parsed.fullUrl) : undefined,
+    subTab: parsed.subTab || null,
+    fullUrl: parsed.fullUrl || (platform === 'txt' || platform === 'reddit' || platform === 'telegram' || platform === 'calendar' ? profileUrls[platform] : null),
+    alias: resolvedAlias,
+    directExternalLink: typeof parsed.directExternalLink === 'boolean'
+      ? parsed.directExternalLink
+      : Boolean(existing.directExternalLink),
+    filterKeywords: Array.isArray(existing.filterKeywords) ? existing.filterKeywords : [],
+    boosted: Boolean(existing.boosted),
+    lastChecked: new Date().toISOString(),
+    postCount: profileData.posts.length,
+    latestPostDate,
+  };
+
+  // Re-read store right before writing so concurrent updates aren't clobbered
+  const freshFeeds = store.get('feeds');
+  const freshIdx = freshFeeds.findIndex(
+    (f) => f.username === oldUsername && (f.platform || 'instagram') === origPlat
+  );
+  if (freshIdx !== -1) {
+    freshFeeds[freshIdx] = updatedEntry;
+  } else {
+    freshFeeds.push(updatedEntry);
+  }
+  store.set('feeds', freshFeeds);
+
+  profileData.feedKey = feedKey;
+  profileData.alias = updatedEntry.alias;
+  profileData.fullUrl = updatedEntry.fullUrl || updatedEntry.url;
+  profileData.directExternalLink = Boolean(updatedEntry.directExternalLink);
+  profileData.filterKeywords = updatedEntry.filterKeywords;
+  const genResult = await generateFeed(feedKey, profileData, store, platform);
+  if (genResult && typeof genResult.postCount === 'number') {
+    const postCountFeeds = store.get('feeds');
+    const pcIdx = postCountFeeds.findIndex((f) => f.username === username && (f.platform || 'instagram') === platform);
+    if (pcIdx !== -1) {
+      postCountFeeds[pcIdx].postCount = genResult.postCount;
+      updatedEntry.postCount = genResult.postCount;
+      store.set('feeds', postCountFeeds);
+    }
+  }
+
+  // Resolve any previous errors or stale warnings for old and new usernames
+  resolveNotificationsBySubstring(`@${oldUsername}`);
+  removeStaleNotificationsForFeed(oldUsername);
+  if (username !== oldUsername) {
+    resolveNotificationsBySubstring(`@${username}`);
+    removeStaleNotificationsForFeed(username);
+  }
+
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('feeds-updated');
+  }
+
+  return updatedEntry;
+}
+
+ipcMain.handle('reconfigure-feed', async (_e, oldUsername, oldPlatform, input) => {
+  return await reconfigureFeedCore(oldUsername, oldPlatform, input);
+});
+
 // ── Custom Website Feed (wizard-based) ─────────────────────────────────────
 
 async function saveCustomFeedCore({ pageUrl, selector, feedName, scrollSelector, scrollCount, usesLogin, authCookieNames, loginState, profileData }) {
@@ -2011,6 +2221,129 @@ async function handleAddCustomFeed(parsed) {
   }
 }
 
+async function updateCustomFeedCore(existingUsername, { pageUrl, selector, feedName, scrollSelector, scrollCount, usesLogin, authCookieNames, loginState, profileData }, existingPlatform = 'custom') {
+  if (!profileData || profileData.posts.length < 1) {
+    throw new Error('No items were found. Try clicking on a different element.');
+  }
+
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.focus();
+
+  const origPlat = existingPlatform || 'custom';
+  const feeds = store.get('feeds');
+  const existingIdx = feeds.findIndex(
+    (f) => f.username === existingUsername && (f.platform || 'instagram') === origPlat
+  );
+  if (existingIdx === -1) {
+    throw new Error('Feed not found');
+  }
+  const existing = feeds[existingIdx];
+
+  // Prevent colliding with a DIFFERENT custom feed's URL
+  const normalizedPageUrl = normalizeUrlForComparison(pageUrl);
+  if (feeds.some((f, idx) =>
+    idx !== existingIdx &&
+    f.platform === 'custom' &&
+    normalizeUrlForComparison(f.fullUrl || f.url) === normalizedPageUrl
+  )) {
+    throw new Error(`Already tracking this custom URL: ${pageUrl}`);
+  }
+
+  // Keep existing username and feedKey so RSS reader subscriptions never break
+  const username = existing.username;
+  const feedKey = (existing.feedKey || username).replace(/\//g, '-');
+
+  const realPosts = profileData.posts.filter(p => !p.timestampEstimated && p.timestamp);
+  const postsWithTs = realPosts.length > 0 ? realPosts : profileData.posts.filter(p => p.timestamp);
+  const latestPostDate = postsWithTs.length > 0
+    ? new Date(Math.max(...postsWithTs.map(p => new Date(p.timestamp).getTime()))).toISOString()
+    : null;
+
+  const resolvedUsesLogin = typeof usesLogin === 'boolean' ? usesLogin : Boolean(existing.usesLogin);
+  const isCustomLoggedIn = resolvedUsesLogin && loginState === 'logged-in';
+  const isCustomLoggedOut = resolvedUsesLogin && loginState === 'logged-out';
+
+  const updatedEntry = {
+    url: pageUrl,
+    username,
+    feedKey,
+    platform: 'custom',
+    subTab: null,
+    fullUrl: pageUrl,
+    selector,
+    scrollSelector: scrollSelector || null,
+    scrollCount: scrollCount || 0,
+    usesLogin: resolvedUsesLogin,
+    loggedIn: isCustomLoggedIn,
+    loginError: isCustomLoggedOut,
+    loginPaused: isCustomLoggedOut,
+    loginPausedAt: isCustomLoggedOut ? new Date().toISOString() : null,
+    loginLockedOut: false,
+    authCookieNames: Array.isArray(authCookieNames) ? authCookieNames : (resolvedUsesLogin ? (existing.authCookieNames || []) : []),
+    lastError: isCustomLoggedOut ? 'Login session required. Click Re-login to sign in.' : null,
+    alias: (feedName && String(feedName).trim()) || existing.alias || username,
+    filterKeywords: Array.isArray(existing.filterKeywords) ? existing.filterKeywords : [],
+    boosted: Boolean(existing.boosted),
+    lastChecked: new Date().toISOString(),
+    postCount: profileData.posts.length,
+    latestPostDate,
+  };
+
+  feeds[existingIdx] = updatedEntry;
+  store.set('feeds', feeds);
+
+  profileData.feedKey = feedKey;
+  profileData.alias = updatedEntry.alias;
+  profileData.fullUrl = updatedEntry.fullUrl;
+  profileData.filterKeywords = updatedEntry.filterKeywords;
+  const genResultCustom = await generateFeed(feedKey, profileData, store, 'custom');
+  if (genResultCustom && typeof genResultCustom.postCount === 'number') {
+    const freshFeeds = store.get('feeds');
+    const idx = freshFeeds.findIndex((f) => f.username === username && (f.platform || 'instagram') === 'custom');
+    if (idx !== -1) {
+      freshFeeds[idx].postCount = genResultCustom.postCount;
+      updatedEntry.postCount = genResultCustom.postCount;
+      store.set('feeds', freshFeeds);
+    }
+  }
+
+  resolveNotificationsBySubstring(`@${existingUsername}`);
+  removeStaleNotificationsForFeed(existingUsername);
+
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('feeds-updated');
+  }
+
+  return updatedEntry;
+}
+
+async function handleReconfigureCustomFeed(existingUsername, existingPlatform = 'custom', overrideUrl = null) {
+  const origPlat = existingPlatform || 'custom';
+  const feeds = store.get('feeds');
+  const existing = feeds.find((f) => f.username === existingUsername && (f.platform || 'instagram') === origPlat);
+  if (!existing) {
+    throw new Error('Feed not found');
+  }
+
+  const startUrl = overrideUrl || existing.fullUrl || existing.url;
+  isCustomLoginWindowOpen = true;
+  try {
+    const result = await startCustomWizard(startUrl, mainWindow, {
+      isReconfigure: true,
+      existingFeedName: existing.alias || existing.username,
+      existingUsesLogin: Boolean(existing.usesLogin),
+      existingScrollCount: existing.scrollCount || 0,
+      existingScrollSelector: existing.scrollSelector || null,
+    });
+    return await updateCustomFeedCore(
+      existingUsername,
+      { ...result, pageUrl: result.pageUrl || startUrl },
+      origPlat
+    );
+  } finally {
+    isCustomLoginWindowOpen = false;
+  }
+}
+
 function normalizeUrlForComparison(rawUrl) {
   if (!rawUrl) return '';
   try {
@@ -2061,6 +2394,10 @@ ipcMain.handle('start-custom-feed', async (_e, url) => {
   const parsed = parseProfileInput(url);
   if (!parsed) throw new Error('Invalid URL');
   return await handleAddCustomFeed(parsed);
+});
+
+ipcMain.handle('reconfigure-custom-feed', async (_e, username) => {
+  return await handleReconfigureCustomFeed(username, 'custom');
 });
 
 ipcMain.handle('toggle-feed-boost', (_e, username, platform) => {

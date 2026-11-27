@@ -225,11 +225,16 @@ function startFeedServer(store, bridge = {}) {
     const token = store.get('feedToken');
     const tokenSuffix = token ? `?token=${token}` : '';
     const atomTokenSuffix = token ? `&token=${token}` : '';
+    const notifications = bridge.getNotifications ? (bridge.getNotifications() || []) : [];
 
     const enrichedFeeds = feeds.map((f) => {
       const key = f.feedKey || f.username;
+      const hasErrorNotification = notifications.some(
+        (n) => !n.resolved && n.type === 'error' && String(n.message || '').includes(`@${f.username}`)
+      );
       return {
         ...f,
+        hasErrorNotification,
         rssUrl: `${feedBase}/feed/${key}${tokenSuffix}`,
         atomUrl: `${feedBase}/feed/${key}?format=atom${atomTokenSuffix}`,
       };
@@ -245,6 +250,30 @@ function startFeedServer(store, bridge = {}) {
         throw new Error('Feed addition not available in current process');
       }
       const entry = await bridge.addFeed(req.body);
+      const feedBase = resolveFeedBaseUrl(store);
+      const token = store.get('feedToken');
+      const tokenSuffix = token ? `?token=${token}` : '';
+      const key = entry.feedKey || entry.username;
+
+      res.json({
+        success: true,
+        feed: entry,
+        rssUrl: `${feedBase}/feed/${key}${tokenSuffix}`,
+      });
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+
+  // ── Remote API: Reconfigure Feed (Re-do Setup) ────────────────────────────
+  app.post('/api/feed/reconfigure', requireWebAuth, async (req, res) => {
+    try {
+      const { oldUsername, oldPlatform, ...payload } = req.body || {};
+      if (!oldUsername) throw new Error('oldUsername required');
+      if (!bridge.reconfigureFeed) {
+        throw new Error('Feed reconfiguration not available in current process');
+      }
+      const entry = await bridge.reconfigureFeed(oldUsername, oldPlatform, payload);
       const feedBase = resolveFeedBaseUrl(store);
       const token = store.get('feedToken');
       const tokenSuffix = token ? `?token=${token}` : '';
@@ -374,15 +403,22 @@ function startFeedServer(store, bridge = {}) {
 
   app.post('/api/custom-wizard/confirm', requireWebAuth, async (req, res) => {
     try {
-      const { wizardId, feedName } = req.body || {};
+      const { wizardId, feedName, reconfigureUsername } = req.body || {};
       if (!wizardId) throw new Error('wizardId required');
       const confirmedData = await confirmRemoteWizard(wizardId, { feedName });
 
-      if (!bridge.saveCustomFeed) {
-        throw new Error('Save custom feed not available in bridge');
+      let entry;
+      if (reconfigureUsername) {
+        if (!bridge.updateCustomFeed) {
+          throw new Error('Update custom feed not available in bridge');
+        }
+        entry = await bridge.updateCustomFeed(reconfigureUsername, confirmedData);
+      } else {
+        if (!bridge.saveCustomFeed) {
+          throw new Error('Save custom feed not available in bridge');
+        }
+        entry = await bridge.saveCustomFeed(confirmedData);
       }
-
-      const entry = await bridge.saveCustomFeed(confirmedData);
       const feedBase = resolveFeedBaseUrl(store);
       const token = store.get('feedToken');
       const tokenSuffix = token ? `?token=${token}` : '';

@@ -949,6 +949,44 @@ body {
   color: #fff;
 }
 
+.feed-category-tab.feed-category-tab-issues {
+  background: rgba(248, 113, 113, 0.1);
+  border-color: rgba(248, 113, 113, 0.35);
+  color: #fca5a5;
+}
+
+.feed-category-tab.feed-category-tab-issues .feed-tab-count {
+  background: rgba(248, 113, 113, 0.18);
+  border-color: rgba(248, 113, 113, 0.35);
+  color: #fecaca;
+}
+
+.feed-category-tab.feed-category-tab-issues.is-active {
+  background: rgba(248, 113, 113, 0.26);
+  border-color: #f87171;
+  color: #fff;
+  box-shadow: 0 2px 8px rgba(248, 113, 113, 0.25);
+}
+
+.feed-item-card.feed-has-issue {
+  background: rgba(139, 0, 0, 0.24);
+  border-color: rgba(248, 113, 113, 0.45);
+}
+
+.reconfigure-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: rgba(99, 102, 241, 0.14);
+  border: 1px solid rgba(99, 102, 241, 0.35);
+  color: #c7d2fe;
+  border-radius: var(--radius-sm);
+  padding: 8px 12px;
+  font-size: 13px;
+  margin-bottom: 12px;
+}
+
 .feeds-grid {
   display: flex;
   flex-direction: column;

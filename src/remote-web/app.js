@@ -8,9 +8,12 @@
   let activeWizardId = null;
   let activeWizardData = null;
   let cachedFeeds = [];
+  let cachedLogins = {};
   let feedSearchQuery = '';
   let activeCategory = 'All';
   let editingFeedKey = null;
+  let reconfiguringFeedKey = null;
+  let reconfigureCustomTarget = null;
 
   // DOM Elements
   const viewLogin = document.getElementById('view-login');
@@ -75,6 +78,9 @@
   const btnScrollPage = document.getElementById('btn-scroll-page');
   const studioCandidatesRow = document.getElementById('studio-candidates-row');
   const studioCandidatesList = document.getElementById('studio-candidates-list');
+  const customReconfigureBanner = document.getElementById('custom-reconfigure-banner');
+  const customReconfigureLabel = document.getElementById('custom-reconfigure-label');
+  const btnCancelCustomReconfigure = document.getElementById('btn-cancel-custom-reconfigure');
 
   const toastEl = document.getElementById('toast');
 
@@ -247,6 +253,7 @@
     try {
       const data = await api('/api/platforms');
       const logins = data.logins || {};
+      cachedLogins = logins;
 
       const map = {
         reddit: 'pbadge-reddit',
@@ -268,6 +275,9 @@
             el.title = `${platform}: Not logged in on Mac Mini`;
           }
         }
+      }
+      if (cachedFeeds.length > 0) {
+        renderFeedsList();
       }
     } catch (_) {}
   }
@@ -349,6 +359,27 @@
     });
   }
 
+  function feedHasIssue(feed) {
+    const plat = feed.platform || 'instagram';
+    const lastCheckedMs = feed.lastChecked ? new Date(feed.lastChecked).getTime() : 0;
+    const staleThresholdMs = feed.boosted ? 2 * 60 * 60 * 1000 : 6 * 60 * 60 * 1000;
+    const isStale = (Date.now() - lastCheckedMs) > staleThresholdMs;
+    const hasError = Boolean(feed.hasErrorNotification);
+    const isPrivateTgFeed = plat === 'telegram' && Boolean(feed.isPrivate || String(feed.username || '').startsWith('c/') || String(feed.username || '').startsWith('invite/'));
+    const customNeedsRelogin = plat === 'custom' && Boolean(feed.loginError || feed.loginPaused || (feed.usesLogin && feed.loggedIn === false));
+    const customHasError = plat === 'custom' && Boolean(feed.lastError);
+    const hasLoginData = Object.keys(cachedLogins).length > 0;
+    const platformLoggedOut = customNeedsRelogin || (hasLoginData && (
+      (plat === 'instagram' && !cachedLogins.instagram) ||
+      (plat === 'twitter' && !cachedLogins.twitter) ||
+      (plat === 'facebook' && !cachedLogins.facebook) ||
+      (plat === 'linkedin' && !cachedLogins.linkedin) ||
+      (plat === 'reddit' && !cachedLogins.reddit) ||
+      (isPrivateTgFeed && !cachedLogins.telegram)
+    ));
+    return Boolean(isStale || hasError || customHasError || (platformLoggedOut && plat !== 'txt' && plat !== 'calendar'));
+  }
+
   function renderFeedsList() {
     const feeds = cachedFeeds;
     if (!feeds || feeds.length === 0) {
@@ -385,12 +416,15 @@
       groups[cat].push(feed);
     }
 
+    const issueFeeds = searchedFeeds.filter((feed) => feedHasIssue(feed));
+
     const orderedCategories = groupOrder.filter((c) => groups[c]);
     for (const cat of Object.keys(groups)) {
       if (!orderedCategories.includes(cat)) orderedCategories.push(cat);
     }
 
-    if (!activeCategory || (activeCategory !== 'All' && !orderedCategories.includes(activeCategory))) {
+    const validCategories = ['All', ...orderedCategories, ...(issueFeeds.length > 0 ? ['Issues'] : [])];
+    if (!activeCategory || !validCategories.includes(activeCategory)) {
       activeCategory = 'All';
     }
 
@@ -427,6 +461,22 @@
         });
         feedCategoryTabs.appendChild(tab);
       }
+
+      // "Issues" Tab at the end — only shown when there are feeds with issues
+      if (issueFeeds.length > 0) {
+        const issuesTab = document.createElement('button');
+        issuesTab.type = 'button';
+        issuesTab.className = 'feed-category-tab feed-category-tab-issues' + (activeCategory === 'Issues' ? ' is-active' : '');
+        issuesTab.innerHTML = `
+          <span class="feed-tab-label">Issues</span>
+          <span class="feed-tab-count">${issueFeeds.length}</span>
+        `;
+        issuesTab.addEventListener('click', () => {
+          activeCategory = 'Issues';
+          renderFeedsList();
+        });
+        feedCategoryTabs.appendChild(issuesTab);
+      }
     }
 
     // 4. If query provided but 0 results found
@@ -459,7 +509,11 @@
     }
 
     // 5. Select feeds to display based on activeCategory
-    const feedsToShow = activeCategory === 'All' ? searchedFeeds : (groups[activeCategory] || []);
+    const feedsToShow = activeCategory === 'All'
+      ? searchedFeeds
+      : activeCategory === 'Issues'
+        ? issueFeeds
+        : (groups[activeCategory] || []);
 
     feedsListContainer.innerHTML = feedsToShow.map((feed) => {
       const plat = feed.platform || 'instagram';
@@ -471,7 +525,9 @@
         : 'Never';
       const currentKeywords = (Array.isArray(feed.filterKeywords) ? feed.filterKeywords : []).join(', ');
       const isEditing = editingFeedKey === feedKey;
+      const isReconfiguring = reconfiguringFeedKey === feedKey;
       const customNeedsRelogin = plat === 'custom' && Boolean(feed.loginError || feed.loginPaused || (feed.usesLogin && feed.loggedIn === false));
+      const hasIssue = feedHasIssue(feed);
 
       if (isEditing) {
         return `
@@ -519,6 +575,52 @@
         `;
       }
 
+      if (isReconfiguring) {
+        const sourceUrl = feed.fullUrl || feed.url || '';
+        return `
+          <div class="feed-item-card is-editing is-reconfiguring" data-username="${escapeHtml(feed.username)}" data-platform="${escapeHtml(plat)}" data-feedkey="${escapeHtml(feedKey)}">
+            <div class="feed-item-top">
+              <div class="feed-item-info">
+                <div class="feed-platform-icon ${escapeHtml(plat)}">
+                  ${getPlatformIcon(plat)}
+                </div>
+                <div class="feed-name-block">
+                  <div class="feed-alias">Re-do Setup: ${escapeHtml(alias)}</div>
+                  <div class="feed-handle">RSS link stays unchanged</div>
+                </div>
+              </div>
+            </div>
+
+            <div class="feed-edit-container">
+              <div class="feed-edit-row">
+                <label class="feed-edit-label" for="reconfig-url-${escapeHtml(feedKey)}">Source URL or Handle</label>
+                <input type="text" id="reconfig-url-${escapeHtml(feedKey)}" class="input-field reconfig-url-input" value="${escapeHtml(sourceUrl)}" placeholder="https://..." spellcheck="false" />
+                <span class="feed-edit-hint">Modify the URL or handle and re-scrape in place without changing your RSS feed link.</span>
+              </div>
+              <div class="feed-edit-row">
+                <label class="feed-edit-label" for="reconfig-alias-${escapeHtml(feedKey)}">Feed Title / Alias (optional)</label>
+                <input type="text" id="reconfig-alias-${escapeHtml(feedKey)}" class="input-field reconfig-alias-input" value="${escapeHtml(alias)}" placeholder="Keep current name" />
+              </div>
+              ${plat === 'reddit' ? `
+              <div class="feed-edit-row">
+                <label class="feed-edit-label" style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+                  <input type="checkbox" id="reconfig-direct-link-${escapeHtml(feedKey)}" ${feed.directExternalLink ? 'checked' : ''} />
+                  <span>▶ Direct Media Link (open external video/link directly)</span>
+                </label>
+              </div>
+              ` : ''}
+              <div class="feed-edit-actions">
+                <button type="button" class="btn btn-primary btn-sm btn-save-reconfigure">
+                  <span class="btn-text">Save Setup</span>
+                  <span class="spinner" style="display: none;"></span>
+                </button>
+                <button type="button" class="btn btn-outline btn-sm btn-cancel-reconfigure">Cancel</button>
+              </div>
+            </div>
+          </div>
+        `;
+      }
+
       const customStatusMeta = plat === 'custom'
         ? customNeedsRelogin
           ? `<span class="badge-filter" title="${escapeHtml(feed.lastError || 'Re-login needed on desktop app')}">⚠️ Re-login Needed</span>`
@@ -530,7 +632,7 @@
         : '';
 
       return `
-        <div class="feed-item-card" data-username="${escapeHtml(feed.username)}" data-platform="${escapeHtml(plat)}" data-feedkey="${escapeHtml(feedKey)}">
+        <div class="feed-item-card${hasIssue ? ' feed-has-issue' : ''}" data-username="${escapeHtml(feed.username)}" data-platform="${escapeHtml(plat)}" data-feedkey="${escapeHtml(feedKey)}">
           <div class="feed-item-top">
             <div class="feed-item-info">
               <div class="feed-platform-icon ${escapeHtml(plat)}">
@@ -562,6 +664,9 @@
             </button>
             <button type="button" class="btn btn-outline btn-sm btn-rename-feed" data-feedkey="${escapeHtml(feedKey)}" title="Rename feed and auto-update URL">
               ✏️ Rename
+            </button>
+            <button type="button" class="btn btn-outline btn-sm btn-reconfigure-feed" data-username="${escapeHtml(feed.username)}" data-platform="${escapeHtml(plat)}" data-feedkey="${escapeHtml(feedKey)}" title="Re-do setup (edit URL or items)">
+              ⚙️ Setup
             </button>
             ${(plat === 'custom' && customNeedsRelogin) ? `
             <button type="button" class="btn btn-outline btn-sm btn-confirm-custom-login" data-username="${escapeHtml(feed.username)}" title="Manually confirm login and refresh feed">
@@ -646,6 +751,7 @@
     feedsListContainer.querySelectorAll('.btn-rename-feed').forEach((btn) => {
       btn.addEventListener('click', () => {
         const feedKey = btn.dataset.feedkey;
+        reconfiguringFeedKey = null;
         editingFeedKey = feedKey;
         renderFeedsList();
         const input = document.getElementById(`rename-input-${feedKey}`);
@@ -656,8 +762,35 @@
       });
     });
 
-    // 4. Editing card actions (Save / Cancel)
-    const editingCard = feedsListContainer.querySelector('.feed-item-card.is-editing');
+    // 3b. Re-do Setup actions
+    feedsListContainer.querySelectorAll('.btn-reconfigure-feed').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const username = btn.dataset.username;
+        const platform = btn.dataset.platform;
+        const feedKey = btn.dataset.feedkey;
+        const feed = cachedFeeds.find(
+          (f) => f.username === username && (f.platform || 'instagram') === platform
+        );
+        if (!feed) return;
+
+        if (platform === 'custom') {
+          startCustomReconfigureUI(feed);
+          return;
+        }
+
+        editingFeedKey = null;
+        reconfiguringFeedKey = feedKey;
+        renderFeedsList();
+        const urlInput = document.getElementById(`reconfig-url-${feedKey}`);
+        if (urlInput) {
+          urlInput.focus();
+          urlInput.select();
+        }
+      });
+    });
+
+    // 4. Editing card actions (Save / Cancel for Rename)
+    const editingCard = feedsListContainer.querySelector('.feed-item-card.is-editing:not(.is-reconfiguring)');
     if (editingCard) {
       const feedKey = editingCard.dataset.feedkey;
       const username = editingCard.dataset.username;
@@ -742,6 +875,90 @@
 
       if (renameInput) renameInput.addEventListener('keydown', handleKey);
       if (filterInput) filterInput.addEventListener('keydown', handleKey);
+    }
+
+    // 5. Reconfiguring card actions (Save / Cancel for Re-do Setup)
+    const reconfigCard = feedsListContainer.querySelector('.feed-item-card.is-reconfiguring');
+    if (reconfigCard) {
+      const feedKey = reconfigCard.dataset.feedkey;
+      const username = reconfigCard.dataset.username;
+      const platform = reconfigCard.dataset.platform;
+      const urlInput = document.getElementById(`reconfig-url-${feedKey}`);
+      const aliasInput = document.getElementById(`reconfig-alias-${feedKey}`);
+      const directLinkInput = document.getElementById(`reconfig-direct-link-${feedKey}`);
+      const btnSave = reconfigCard.querySelector('.btn-save-reconfigure');
+      const btnCancel = reconfigCard.querySelector('.btn-cancel-reconfigure');
+
+      const doSaveReconfig = async () => {
+        const newUrl = urlInput ? urlInput.value.trim() : '';
+        if (!newUrl) {
+          showToast('Please enter a source URL or handle');
+          return;
+        }
+        const alias = aliasInput ? aliasInput.value.trim() : '';
+        const payload = {
+          oldUsername: username,
+          oldPlatform: platform,
+          targetUrl: newUrl,
+          url: newUrl,
+          fullUrl: newUrl,
+          alias: alias || undefined,
+        };
+        if (platform === 'reddit' && directLinkInput) {
+          payload.platform = 'reddit';
+          payload.directExternalLink = Boolean(directLinkInput.checked);
+        } else if (platform === 'calendar') {
+          payload.platform = 'calendar';
+        }
+
+        if (btnSave) {
+          btnSave.disabled = true;
+          const textSpan = btnSave.querySelector('.btn-text');
+          const spinner = btnSave.querySelector('.spinner');
+          if (textSpan) textSpan.textContent = 'Saving…';
+          if (spinner) spinner.style.display = 'inline-block';
+        }
+
+        try {
+          await api('/api/feed/reconfigure', {
+            method: 'POST',
+            body: JSON.stringify(payload),
+          });
+          reconfiguringFeedKey = null;
+          showToast('Feed setup updated!');
+          await loadFeeds();
+        } catch (err) {
+          showToast(`Setup update failed: ${err.message}`);
+          if (btnSave) {
+            btnSave.disabled = false;
+            const textSpan = btnSave.querySelector('.btn-text');
+            const spinner = btnSave.querySelector('.spinner');
+            if (textSpan) textSpan.textContent = 'Save Setup';
+            if (spinner) spinner.style.display = 'none';
+          }
+        }
+      };
+
+      if (btnSave) btnSave.addEventListener('click', doSaveReconfig);
+      if (btnCancel) {
+        btnCancel.addEventListener('click', () => {
+          reconfiguringFeedKey = null;
+          renderFeedsList();
+        });
+      }
+
+      const handleReconfigKey = (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          doSaveReconfig();
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          reconfiguringFeedKey = null;
+          renderFeedsList();
+        }
+      };
+      if (urlInput) urlInput.addEventListener('keydown', handleReconfigKey);
+      if (aliasInput) aliasInput.addEventListener('keydown', handleReconfigKey);
     }
   }
 
@@ -994,6 +1211,45 @@
   });
 
   // ── Custom Website Studio Logic ───────────────────────────────────────────
+  function clearCustomReconfigureState() {
+    reconfigureCustomTarget = null;
+    if (customReconfigureBanner) customReconfigureBanner.style.display = 'none';
+    const confirmText = btnConfirmCustom?.querySelector('span:first-child');
+    if (confirmText) confirmText.textContent = 'Create RSS Feed';
+  }
+
+  function startCustomReconfigureUI(feed) {
+    reconfigureCustomTarget = feed;
+    if (customReconfigureBanner && customReconfigureLabel) {
+      customReconfigureLabel.textContent = `⚙️ Reconfiguring: ${feed.alias || feed.username}`;
+      customReconfigureBanner.style.display = 'flex';
+    }
+    const confirmText = btnConfirmCustom?.querySelector('span:first-child');
+    if (confirmText) confirmText.textContent = 'Save Feed Setup';
+
+    // Switch to Add Feed tab -> Custom Site mode
+    document.querySelector('[data-tab="tab-add"]')?.click();
+    document.querySelector('.mode-pill[data-mode="custom"]')?.click();
+
+    customStepInteractive.style.display = 'none';
+    customStepUrl.style.display = 'block';
+    customStartStatus.style.display = 'none';
+    if (customTargetUrl) {
+      customTargetUrl.value = feed.fullUrl || feed.url || '';
+      customTargetUrl.focus();
+      customTargetUrl.select();
+    }
+    showToast('Edit the URL if needed, then tap Load Site to re-select articles.');
+  }
+
+  if (btnCancelCustomReconfigure) {
+    btnCancelCustomReconfigure.addEventListener('click', () => {
+      clearCustomReconfigureState();
+      if (customTargetUrl) customTargetUrl.value = '';
+      document.querySelector('[data-tab="tab-feeds"]')?.click();
+    });
+  }
+
   formCustomStart.addEventListener('submit', async (e) => {
     e.preventDefault();
     customStartStatus.style.display = 'none';
@@ -1021,7 +1277,7 @@
       // Render step B
       studioPageTitle.textContent = res.pageTitle || 'Custom Site';
       studioPageUrl.textContent = res.pageUrl;
-      customFeedName.value = res.pageTitle || '';
+      customFeedName.value = (reconfigureCustomTarget && reconfigureCustomTarget.alias) || res.pageTitle || '';
       studioScreenshot.src = res.screenshot;
 
       // Render candidates pills if any
@@ -1191,6 +1447,7 @@
     if (!activeWizardId) return;
 
     const feedName = customFeedName.value.trim();
+    const isReconfiguring = Boolean(reconfigureCustomTarget);
 
     const btnText = btnConfirmCustom.querySelector('span:first-child');
     const spinner = btnConfirmCustom.querySelector('.spinner');
@@ -1205,24 +1462,26 @@
         body: JSON.stringify({
           wizardId: activeWizardId,
           feedName,
+          reconfigureUsername: isReconfiguring ? reconfigureCustomTarget.username : undefined,
         }),
       });
 
       activeWizardId = null;
       activeWizardData = null;
+      clearCustomReconfigureState();
 
       // Reset studio view
       customStepInteractive.style.display = 'none';
       customStepUrl.style.display = 'block';
       customTargetUrl.value = '';
 
-      showToast('Custom feed created successfully!');
+      showToast(isReconfiguring ? 'Custom feed setup updated!' : 'Custom feed created successfully!');
 
       // Switch to Feeds tab
       document.querySelector('[data-tab="tab-feeds"]').click();
       loadFeeds();
     } catch (err) {
-      showToast(`Failed to create feed: ${err.message}`);
+      showToast(`Failed to ${isReconfiguring ? 'update' : 'create'} feed: ${err.message}`);
     } finally {
       btnConfirmCustom.disabled = false;
       btnText.style.display = 'inline';
@@ -1241,6 +1500,7 @@
     }
     activeWizardId = null;
     activeWizardData = null;
+    clearCustomReconfigureState();
     customStepInteractive.style.display = 'none';
     customStepUrl.style.display = 'block';
     showToast('Cancelled setup');

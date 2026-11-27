@@ -44,6 +44,7 @@ contextBridge.exposeInMainWorld('api', {
 
   // Custom website
   startCustomFeed: (url) => ipcRenderer.invoke('start-custom-feed', url),
+  reconfigureCustomFeed: (username) => ipcRenderer.invoke('reconfigure-custom-feed', username),
   openCustomLogin: (url, username) => ipcRenderer.invoke('open-custom-login', url, username),
   confirmCustomLogin: (username) => ipcRenderer.invoke('confirm-custom-login', username),
   toggleCustomLogin: (username, usesLogin) => ipcRenderer.invoke('toggle-custom-login', username, usesLogin),
@@ -52,6 +53,7 @@ contextBridge.exposeInMainWorld('api', {
   // Feeds
   getFeeds: () => ipcRenderer.invoke('get-feeds'),
   addFeed: (url) => ipcRenderer.invoke('add-feed', url),
+  reconfigureFeed: (oldUsername, oldPlatform, input) => ipcRenderer.invoke('reconfigure-feed', oldUsername, oldPlatform, input),
   renameFeed: (username, platform, newAlias, filterKeywords, usesLogin) => ipcRenderer.invoke('rename-feed', username, platform, newAlias, filterKeywords, usesLogin),
   toggleFeedBoost: (username, platform) => ipcRenderer.invoke('toggle-feed-boost', username, platform),
   removeFeed: (username, platform) => ipcRenderer.invoke('remove-feed', username, platform),

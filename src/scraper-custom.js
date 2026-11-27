@@ -348,10 +348,25 @@ async function clearSiteCookiesAndStorage(rawUrl, preserveCloudflare = true) {
  * Open the Custom Website Wizard.
  * @param {string} siteUrl – The URL the user entered
  * @param {BrowserWindow} parentWindow – The main app window
+ * @param {object} [options] – Optional reconfigure settings
+ * @param {boolean} [options.isReconfigure] – True when re-doing setup on an existing feed
+ * @param {string} [options.existingFeedName] – Existing alias to pre-fill
+ * @param {boolean} [options.existingUsesLogin] – Existing usesLogin flag
+ * @param {number} [options.existingScrollCount] – Existing scrollCount
+ * @param {string|null} [options.existingScrollSelector] – Existing scrollSelector
  * @returns {Promise<{pageUrl, selector, feedName, usesLogin, authCookieNames, profileData}>}
  */
-function startCustomWizard(siteUrl, parentWindow) {
+function startCustomWizard(siteUrl, parentWindow, options = {}) {
   return new Promise(async (resolve, reject) => {
+    const isReconfigure = Boolean(options && options.isReconfigure);
+    const existingFeedName = (options && options.existingFeedName) || '';
+    const existingUsesLogin = Boolean(options && options.existingUsesLogin);
+    const existingScrollCount = Number.isFinite(Number(options && options.existingScrollCount))
+      ? Math.max(0, parseInt(options.existingScrollCount, 10))
+      : 0;
+    const existingScrollSelector = (options && options.existingScrollSelector) || null;
+    const wizardTitle = isReconfigure ? 'UnSocial — Reconfigure Custom Feed' : 'UnSocial — Custom Feed Wizard';
+
     // Normalise URL
     if (!/^https?:\/\//i.test(siteUrl)) siteUrl = 'https://' + siteUrl;
 
@@ -370,7 +385,7 @@ function startCustomWizard(siteUrl, parentWindow) {
       width: 1280,
       height: 900,
       parent: parentWindow,
-      title: 'UnSocial — Custom Feed Wizard',
+      title: wizardTitle,
       icon: path.join(__dirname, '..', 'assets', 'icon.png'),
       webPreferences: {
         preload: path.join(__dirname, 'preload-custom.js'),
@@ -409,15 +424,15 @@ function startCustomWizard(siteUrl, parentWindow) {
         const currentUrl = wizardWin.webContents.getURL();
         if (currentUrl && !currentUrl.startsWith('about:')) targetUrl = currentUrl;
       }
-      injectToolbar(wizardWin, step, targetUrl).catch(() => { });
+      injectToolbar(wizardWin, step, targetUrl, { isReconfigure, existingUsesLogin, wizardTitle }).catch(() => { });
     });
     wizardWin.webContents.on('did-navigate', () => {
-      injectToolbar(wizardWin, step, targetUrl).catch(() => { });
+      injectToolbar(wizardWin, step, targetUrl, { isReconfigure, existingUsesLogin, wizardTitle }).catch(() => { });
     });
     wizardWin.webContents.on('page-title-updated', (_event, title) => {
       const t = (title || '').toLowerCase();
       if (!t.includes('just a moment') && !t.includes('attention required! | cloudflare')) {
-        injectToolbar(wizardWin, step, targetUrl).catch(() => { });
+        injectToolbar(wizardWin, step, targetUrl, { isReconfigure, existingUsesLogin, wizardTitle }).catch(() => { });
       }
     });
 
@@ -431,27 +446,31 @@ function startCustomWizard(siteUrl, parentWindow) {
             userMarkedLogin = data.usesLogin;
           }
           step = 'navigate';
-          injectToolbar(wizardWin, step, targetUrl).catch(() => { });
+          injectToolbar(wizardWin, step, targetUrl, { isReconfigure, existingUsesLogin, wizardTitle }).catch(() => { });
           break;
         }
 
         case 'navigate-to': {
-          targetUrl = data;
+          let nextUrl = String(data || '').trim();
+          if (nextUrl && !/^https?:\/\//i.test(nextUrl)) nextUrl = 'https://' + nextUrl;
+          targetUrl = nextUrl || targetUrl;
           step = 'navigate-loading';
-          wizardWin.loadURL(data);
+          wizardWin.loadURL(targetUrl);
           break;
         }
 
         case 'start-selector': {
           step = 'select';
-          // Pre-check "Uses Login" only if the user said they logged in, or the
+          const currentUrl = wizardWin.webContents.getURL();
+          if (currentUrl && !currentUrl.startsWith('about:')) targetUrl = currentUrl;
+          // Pre-check "Uses Login" only if the user said they logged in, existing feed uses login, or the
           // page itself shows a logged-in session (logout link). Cookies alone
           // are unreliable — many sites give guests "session" cookies too.
           const pageLogin = await detectLoginState(wizardWin.webContents);
           const defaultUsesLogin = userMarkedLogin !== null
             ? userMarkedLogin
-            : pageLogin.state === 'logged-in';
-          injectSelector(wizardWin, defaultUsesLogin).catch(() => { });
+            : (existingUsesLogin || pageLogin.state === 'logged-in');
+          injectSelector(wizardWin, defaultUsesLogin, { isReconfigure, existingFeedName }).catch(() => { });
           break;
         }
 
@@ -461,7 +480,7 @@ function startCustomWizard(siteUrl, parentWindow) {
           step = 'scroll';
           // Stash the selection data for after the scroll step
           wizardWin.__unsocialSelectionData = data;
-          injectScrollStep(wizardWin, targetUrl).catch(() => { });
+          injectScrollStep(wizardWin, { isReconfigure, existingScrollCount, existingScrollSelector }).catch(() => { });
           break;
         }
 
@@ -471,11 +490,12 @@ function startCustomWizard(siteUrl, parentWindow) {
           const selData = wizardWin.__unsocialSelectionData || {};
           const scrollSelector = (data && data.scrollSelector) || null;
           const scrollCount = (data && data.scrollCount) || 0;
-          const profileData = buildProfileData(selData.items, selData.feedName, targetUrl);
+          const resolvedFeedName = selData.feedName || existingFeedName || deriveFeedName(targetUrl);
+          const profileData = buildProfileData(selData.items, resolvedFeedName, targetUrl);
           const finalCookies = await getSiteCookies(targetUrl);
           const usesLogin = typeof selData.usesLogin === 'boolean'
             ? selData.usesLogin
-            : Boolean(userMarkedLogin);
+            : Boolean(userMarkedLogin !== null ? userMarkedLogin : existingUsesLogin);
           const authCookieNames = usesLogin
             ? (finalCookies.authLike.length > 0 ? finalCookies.authLike : finalCookies.nonNoise).map((c) => c.name)
             : [];
@@ -490,7 +510,7 @@ function startCustomWizard(siteUrl, parentWindow) {
           finish(null, {
             pageUrl: targetUrl,
             selector: selData.selector,
-            feedName: selData.feedName || deriveFeedName(targetUrl),
+            feedName: resolvedFeedName,
             scrollSelector,
             scrollCount,
             usesLogin,
@@ -516,8 +536,8 @@ function startCustomWizard(siteUrl, parentWindow) {
     wizardWin.webContents.session.setUserAgent(chromeUA);
     wizardWin.webContents.setUserAgent(chromeUA);
 
-    // Load the site (user will log in here)
-    wizardWin.loadURL(origin);
+    // When reconfiguring, open the feed's current URL directly so the user can edit URL or re-select items immediately
+    wizardWin.loadURL(isReconfigure ? siteUrl : origin);
   });
 }
 
@@ -894,8 +914,9 @@ const EXTRACT_ITEM_JS = `
 
 // ── Toolbar & Selector Injection ───────────────────────────────────────────
 
-async function injectToolbar(win, step, targetUrl) {
+async function injectToolbar(win, step, targetUrl, options = {}) {
   if (win.isDestroyed()) return;
+  const wizardTitle = options.wizardTitle || (options.isReconfigure ? 'UnSocial — Reconfigure Custom Feed' : 'UnSocial — Custom Feed Wizard');
 
   // If page is currently showing Cloudflare Turnstile or security challenge,
   // do NOT inject any toolbar or spacers — DOM mutations cause Turnstile to loop.
@@ -916,7 +937,7 @@ async function injectToolbar(win, step, targetUrl) {
     return;
   }
   try {
-    win.setTitle('UnSocial — Custom Feed Wizard');
+    win.setTitle(wizardTitle);
   } catch (_) {}
 
   const js = `
@@ -939,11 +960,14 @@ async function injectToolbar(win, step, targetUrl) {
 
       var step = ${JSON.stringify(step)};
       var targetUrl = ${JSON.stringify(targetUrl)};
+      var isReconfigure = ${JSON.stringify(Boolean(options && options.isReconfigure))};
+      var existingUsesLogin = ${JSON.stringify(Boolean(options && options.existingUsesLogin))};
 
       if (step === 'login') {
+        var loggedInLabel = (isReconfigure && existingUsesLogin) ? '🔐 Keep Login / Logged In →' : '🔐 I Logged In →';
         bar.innerHTML =
           '<span style="flex:1;">🔐 <b>Step 1:</b> Log in to this website (if needed), then continue:</span>' +
-          '<button id="__us_btn_logged_in" style="background:#4ade80;color:#111;border:none;padding:8px 16px;border-radius:6px;cursor:pointer;font-size:13px;font-weight:600;" title="Mark this feed as using login credentials">🔐 I Logged In →</button>' +
+          '<button id="__us_btn_logged_in" style="background:#4ade80;color:#111;border:none;padding:8px 16px;border-radius:6px;cursor:pointer;font-size:13px;font-weight:600;" title="Mark this feed as using login credentials">' + loggedInLabel + '</button>' +
           '<button id="__us_btn_continue" style="background:#e1306c;color:#fff;border:none;padding:8px 16px;border-radius:6px;cursor:pointer;font-size:13px;font-weight:600;" title="Continue without marking as login-required">Skip Login (Public) →</button>' +
           '<button id="__us_btn_cancel" style="background:transparent;color:#888;border:1px solid #444;padding:8px 14px;border-radius:6px;cursor:pointer;font-size:13px;">Cancel</button>';
 
@@ -1002,8 +1026,10 @@ async function injectToolbar(win, step, targetUrl) {
   } catch (_) { }
 }
 
-async function injectSelector(win, defaultUsesLogin = false) {
+async function injectSelector(win, defaultUsesLogin = false, options = {}) {
   if (win.isDestroyed()) return;
+  const isReconfigure = Boolean(options && options.isReconfigure);
+  const existingFeedName = (options && options.existingFeedName) || '';
 
   const js = `
     (function() {
@@ -1016,6 +1042,8 @@ async function injectSelector(win, defaultUsesLogin = false) {
       bar.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:2147483647;background:#1a1a2e;color:#fff;padding:10px 20px;display:flex;align-items:center;gap:12px;font-family:system-ui,-apple-system,sans-serif;font-size:14px;box-shadow:0 2px 12px rgba(0,0,0,0.5);';
 
       var defaultUsesLogin = ${JSON.stringify(Boolean(defaultUsesLogin))};
+      var isReconfigure = ${JSON.stringify(isReconfigure)};
+      var existingFeedName = ${JSON.stringify(existingFeedName)};
 
       bar.innerHTML =
         '<span id="__us_instructions" style="flex:1;">🎯 <b>Step 3:</b> Hover over items and click on <b>one repeating item</b> (e.g. one post, one article, one card)</span>' +
@@ -1026,11 +1054,15 @@ async function injectSelector(win, defaultUsesLogin = false) {
           '<span>🔐 Uses Login</span>' +
         '</label>' +
         '<input id="__us_name_input" type="text" placeholder="Feed name (optional)" style="display:none;background:#111;color:#fff;border:1px solid #444;padding:8px 12px;border-radius:6px;font-size:13px;width:200px;" />' +
-        '<button id="__us_btn_confirm" style="display:none;background:#4ade80;color:#111;border:none;padding:8px 20px;border-radius:6px;cursor:pointer;font-size:14px;font-weight:600;">Create Feed</button>' +
+        '<button id="__us_btn_confirm" style="display:none;background:#4ade80;color:#111;border:none;padding:8px 20px;border-radius:6px;cursor:pointer;font-size:14px;font-weight:600;">' + (isReconfigure ? 'Save Changes' : 'Create Feed') + '</button>' +
         '<button id="__us_btn_reset" style="display:none;background:#f59e0b;color:#111;border:none;padding:8px 14px;border-radius:6px;cursor:pointer;font-size:13px;">↺ Reset</button>' +
         '<button id="__us_btn_cancel" style="background:transparent;color:#888;border:1px solid #444;padding:8px 14px;border-radius:6px;cursor:pointer;font-size:13px;">Cancel</button>';
 
       document.body.appendChild(bar);
+      if (existingFeedName) {
+        var nameInputEl = document.getElementById('__us_name_input');
+        if (nameInputEl) nameInputEl.value = existingFeedName;
+      }
 
       // ── Hover highlight ──
       var hoverOverlay = document.createElement('div');
@@ -1502,8 +1534,13 @@ module.exports = {
 
 // ── Scroll Step Injection ──────────────────────────────────────────────────
 
-async function injectScrollStep(win) {
+async function injectScrollStep(win, options = {}) {
   if (win.isDestroyed()) return;
+  const existingScrollCount = Number.isFinite(Number(options && options.existingScrollCount))
+    ? Math.max(0, parseInt(options.existingScrollCount, 10))
+    : 0;
+  const existingScrollSelector = (options && options.existingScrollSelector) || null;
+  const defaultScrollInput = existingScrollCount > 0 ? existingScrollCount : 3;
 
   const js = `
     (function() {
@@ -1527,11 +1564,15 @@ async function injectScrollStep(win) {
       bar.id = '__unsocial_toolbar';
       bar.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:2147483647;background:#1a1a2e;color:#fff;padding:10px 20px;display:flex;align-items:center;gap:12px;font-family:system-ui,-apple-system,sans-serif;font-size:14px;box-shadow:0 2px 12px rgba(0,0,0,0.5);flex-wrap:wrap;';
 
+      var defaultScrollInput = ${JSON.stringify(defaultScrollInput)};
+      var existingScrollSelector = ${JSON.stringify(existingScrollSelector)};
+      var existingScrollCount = ${JSON.stringify(existingScrollCount)};
+
       bar.innerHTML =
-        '<span id="__us_scroll_instructions" style="flex:1;min-width:200px;">📜 <b>Step 4:</b> Does this page need scrolling to load more items? Click the <b>scrollable area</b>, or <b>Skip</b> if not needed.</span>' +
+        '<span id="__us_scroll_instructions" style="flex:1;min-width:200px;">📜 <b>Step 4:</b> Does this page need scrolling to load more items? Click the <b>scrollable area</b>, or <b>Skip</b> if not needed.' + (existingScrollCount > 0 ? ' <span style="color:#a5b4fc;">(Previous: ' + existingScrollCount + ' scroll' + (existingScrollCount === 1 ? '' : 's') + ')</span>' : '') + '</span>' +
         '<span id="__us_scroll_selected" style="display:none;color:#4ade80;font-weight:600;flex:1;min-width:200px;">✓ Scroll area selected</span>' +
         '<label style="display:flex;align-items:center;gap:6px;white-space:nowrap;"><span style="font-size:13px;">Scrolls:</span>' +
-        '<input id="__us_scroll_count" type="number" min="0" max="100" value="3" style="width:60px;background:#111;color:#fff;border:1px solid #444;padding:6px 8px;border-radius:6px;font-size:13px;text-align:center;" />' +
+        '<input id="__us_scroll_count" type="number" min="0" max="100" value="' + defaultScrollInput + '" style="width:60px;background:#111;color:#fff;border:1px solid #444;padding:6px 8px;border-radius:6px;font-size:13px;text-align:center;" />' +
         '</label>' +
         '<button id="__us_scroll_whole_page" style="background:#6366f1;color:#fff;border:none;padding:8px 14px;border-radius:6px;cursor:pointer;font-size:13px;font-weight:600;" title="Scroll the whole page instead of a specific area">Whole Page</button>' +
         '<button id="__us_btn_scroll_done" style="background:#4ade80;color:#111;border:none;padding:8px 20px;border-radius:6px;cursor:pointer;font-size:14px;font-weight:600;">Done</button>' +
@@ -1546,7 +1587,7 @@ async function injectScrollStep(win) {
       hoverOverlay.style.cssText = 'position:fixed;pointer-events:none;z-index:2147483646;border:2px dashed #6366f1;background:rgba(99,102,241,0.08);border-radius:4px;transition:all 0.1s ease;display:none;';
       document.body.appendChild(hoverOverlay);
 
-      var scrollSelector = null;
+      var scrollSelector = existingScrollSelector || null;
       var scrollSelectMode = true;
 
       function getScrollableSelector(el) {

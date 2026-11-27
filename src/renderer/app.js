@@ -144,10 +144,11 @@ let activeGroup = null;
   await window.api.checkRedditLogin();
   await window.api.checkTelegramLogin();
 
-  // Setup Reddit, Telegram & Calendar modals
+  // Setup Reddit, Telegram, Calendar & Reconfigure modals
   setupRedditModal();
   setupTelegramModal();
   setupCalendarModal();
+  setupReconfigureModal();
 
   // Load feeds
   await renderFeeds();
@@ -227,6 +228,9 @@ if (window.api.onNotificationsUpdated) {
   window.api.onNotificationsUpdated((data) => {
     notifications = data;
     renderNotifications();
+    if (!document.querySelector('.feed-edit-container')) {
+      renderFeeds();
+    }
   });
 }
 
@@ -563,6 +567,9 @@ document.addEventListener('click', (e) => {
 btnNotifClear.addEventListener('click', async () => {
   notifications = await window.api.clearNotifications();
   renderNotifications();
+  if (!document.querySelector('.feed-edit-container')) {
+    renderFeeds();
+  }
 });
 
 // ── Public Access Overlay ───────────────────────────────────────────────────
@@ -638,6 +645,9 @@ function renderNotifications() {
         e.stopPropagation();
         notifications = await window.api.resolveNotification(n.id);
         renderNotifications();
+        if (!document.querySelector('.feed-edit-container')) {
+          renderFeeds();
+        }
       });
     }
     notifList.appendChild(item);
@@ -1092,6 +1102,37 @@ async function addFeed() {
   }
 }
 
+// ── Feed Issue Detection ────────────────────────────────────────────────
+
+function getFeedIssueInfo(feed) {
+  const platform = feed.platform || 'instagram';
+  const lastCheckedMs = feed.lastChecked ? new Date(feed.lastChecked).getTime() : 0;
+  const staleThresholdMs = feed.boosted ? 2 * 60 * 60 * 1000 : 6 * 60 * 60 * 1000;
+  const isStale = (Date.now() - lastCheckedMs) > staleThresholdMs;
+  const hasError = notifications.some(n => !n.resolved && n.type === 'error' && n.message.includes(`@${feed.username}`));
+  const isPrivateTgFeed = platform === 'telegram' && Boolean(feed.isPrivate || String(feed.username || '').startsWith('c/') || String(feed.username || '').startsWith('invite/'));
+  const customNeedsRelogin = platform === 'custom' && Boolean(feed.loginError || feed.loginPaused || (feed.usesLogin && feed.loggedIn === false));
+  const customHasError = platform === 'custom' && Boolean(feed.lastError);
+  const platformLoggedOut = (platform === 'instagram' && !igLoggedIn) ||
+                            (platform === 'twitter' && !twLoggedIn) ||
+                            (platform === 'facebook' && !fbLoggedIn) ||
+                            (platform === 'linkedin' && !liLoggedIn) ||
+                            (platform === 'reddit' && !rdLoggedIn) ||
+                            (isPrivateTgFeed && !tgLoggedIn) ||
+                            customNeedsRelogin;
+  // txt, calendar, and public telegram/custom feeds don't require login, so only flag for actual staleness, errors, or expired custom login
+  const hasIssue = Boolean(isStale || hasError || customHasError || (platformLoggedOut && platform !== 'txt' && platform !== 'calendar'));
+  return {
+    hasIssue,
+    isStale,
+    hasError,
+    isPrivateTgFeed,
+    customNeedsRelogin,
+    customHasError,
+    platformLoggedOut,
+  };
+}
+
 // ── Render Feeds ────────────────────────────────────────────────────────
 
 async function renderFeeds() {
@@ -1136,13 +1177,17 @@ async function renderFeeds() {
     groups[category].push(feed);
   }
 
+  // Feeds with issues (stale, errored, logged-out platform, or custom feed needing re-login)
+  const issueFeeds = filteredFeeds.filter(feed => getFeedIssueInfo(feed).hasIssue);
+
   // Render in defined order, then any extras
   const orderedCategories = groupOrder.filter(c => groups[c]);
   for (const cat of Object.keys(groups)) {
     if (!orderedCategories.includes(cat)) orderedCategories.push(cat);
   }
 
-  if (!activeGroup || (activeGroup !== 'All' && !orderedCategories.includes(activeGroup))) {
+  const validGroups = ['All', ...orderedCategories, ...(issueFeeds.length > 0 ? ['Issues'] : [])];
+  if (!activeGroup || !validGroups.includes(activeGroup)) {
     activeGroup = 'All';
   }
 
@@ -1179,6 +1224,23 @@ async function renderFeeds() {
     tabsContainer.appendChild(tab);
   }
 
+  // "Issues" tab at the end — only shown when there are feeds with issues
+  if (issueFeeds.length > 0) {
+    const issuesTab = document.createElement('button');
+    issuesTab.type = 'button';
+    issuesTab.className = 'feed-tab feed-tab-issues' + (activeGroup === 'Issues' ? ' is-active' : '');
+    issuesTab.title = 'Filter feeds with errors, stale updates, or expired logins';
+    issuesTab.innerHTML = `
+      <span class="feed-tab-label">Issues</span>
+      <span class="feed-group-count">${issueFeeds.length}</span>
+    `;
+    issuesTab.addEventListener('click', () => {
+      activeGroup = 'Issues';
+      renderFeeds();
+    });
+    tabsContainer.appendChild(issuesTab);
+  }
+
   feedsList.innerHTML = '';
 
   if (filteredFeeds.length === 0 && query) {
@@ -1207,7 +1269,11 @@ async function renderFeeds() {
   const activeFeedsGrid = document.createElement('div');
   activeFeedsGrid.className = 'group-feeds-grid';
 
-  const feedsToShow = activeGroup === 'All' ? filteredFeeds : (groups[activeGroup] || []);
+  const feedsToShow = activeGroup === 'All'
+    ? filteredFeeds
+    : activeGroup === 'Issues'
+      ? issueFeeds
+      : (groups[activeGroup] || []);
   for (const feed of feedsToShow) {
     const card = buildFeedCard(feed);
     activeFeedsGrid.appendChild(card);
@@ -1225,22 +1291,13 @@ function buildFeedCard(feed) {
     const showLoginBtn = platform === 'custom';
 
     // Detect stale (>6h), errored feeds, or logged-out platform
-    const lastCheckedMs = feed.lastChecked ? new Date(feed.lastChecked).getTime() : 0;
-    const staleThresholdMs = feed.boosted ? 2 * 60 * 60 * 1000 : 6 * 60 * 60 * 1000;
-    const isStale = (Date.now() - lastCheckedMs) > staleThresholdMs;
-    const hasError = notifications.some(n => !n.resolved && n.type === 'error' && n.message.includes(`@${feed.username}`));
-    const isPrivateTgFeed = platform === 'telegram' && Boolean(feed.isPrivate || String(feed.username || '').startsWith('c/') || String(feed.username || '').startsWith('invite/'));
-    const customNeedsRelogin = platform === 'custom' && Boolean(feed.loginError || feed.loginPaused || (feed.usesLogin && feed.loggedIn === false));
-    const customHasError = platform === 'custom' && Boolean(feed.lastError);
-    const platformLoggedOut = (platform === 'instagram' && !igLoggedIn) ||
-                              (platform === 'twitter' && !twLoggedIn) ||
-                              (platform === 'facebook' && !fbLoggedIn) ||
-                              (platform === 'linkedin' && !liLoggedIn) ||
-                              (platform === 'reddit' && !rdLoggedIn) ||
-                              (isPrivateTgFeed && !tgLoggedIn) ||
-                              customNeedsRelogin;
-    // txt, calendar, and public telegram/custom feeds don't require login, so only mark stale for actual staleness, errors, or expired custom login
-    if (isStale || hasError || customHasError || (platformLoggedOut && platform !== 'txt' && platform !== 'calendar')) {
+    const {
+      hasIssue,
+      isPrivateTgFeed,
+      customNeedsRelogin,
+      customHasError,
+    } = getFeedIssueInfo(feed);
+    if (hasIssue) {
       card.classList.add('feed-stale');
     }
 
@@ -1347,11 +1404,23 @@ function buildFeedCard(feed) {
         </div>
       </div>
       <div class="feed-actions">
-        <button class="btn btn-outline btn-icon-action feed-action-btn btn-rename" title="Rename" aria-label="Rename feed">
+        <button class="btn btn-outline btn-icon-action feed-action-btn btn-rename" title="Rename & filters" aria-label="Rename feed">
           <span class="btn-icon" aria-hidden="true">
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <path d="M12 20h9"/>
               <path d="M16.5 3.5a2.1 2.1 0 1 1 3 3L7 19l-4 1 1-4 12.5-12.5z"/>
+            </svg>
+          </span>
+        </button>
+        <button class="btn btn-outline btn-icon-action feed-action-btn btn-reconfigure" title="${platform === 'custom' ? 'Re-do setup (change URL, items, or scrolling)' : 'Re-do setup (edit URL / feed settings)'}" aria-label="Re-do feed setup">
+          <span class="btn-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/>
+            </svg>
+          </span>
+          <span class="btn-spinner" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
             </svg>
           </span>
         </button>
@@ -1563,6 +1632,36 @@ function buildFeedCard(feed) {
 
       renameInput.addEventListener('keydown', handleKey);
       filterInput.addEventListener('keydown', handleKey);
+    });
+
+    card.querySelector('.btn-reconfigure').addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      if (platform === 'custom') {
+        setBtnLoading(btn, true);
+        try {
+          await window.api.reconfigureCustomFeed(feed.username);
+          toast(`Feed setup updated for "${feed.alias || feed.username}"!`, 'success');
+          await renderFeeds();
+        } catch (err) {
+          const msg = err?.message || String(err || '');
+          if (msg.includes('cancelled') || msg.includes('closed')) {
+            toast('Setup cancelled', 'info');
+          } else {
+            toast(msg || 'Failed to reconfigure feed', 'error');
+          }
+        } finally {
+          setBtnLoading(btn, false);
+          window.focus();
+        }
+      } else if (platform === 'reddit') {
+        openRedditModal(feed.fullUrl || feed.url, feed);
+      } else if (platform === 'telegram') {
+        openTelegramModal(feed);
+      } else if (platform === 'calendar') {
+        openCalendarModal(feed);
+      } else {
+        openReconfigureModal(feed);
+      }
     });
 
     card.querySelector('.btn-refresh').addEventListener('click', async (e) => {
@@ -1938,6 +2037,7 @@ const redditModalError = $('#reddit-modal-error');
 
 let activeRedditTab = 'subreddit';
 let userCustomizedAlias = false;
+let editingRedditFeed = null;
 
 let selectedFlairs = [];
 let selectedKeywords = [];
@@ -2171,14 +2271,23 @@ function updateRedditBuilder() {
   }
 }
 
-async function openRedditModal(initialUrl = '') {
+async function openRedditModal(initialUrl = '', editFeed = null) {
   if (!redditModalOverlay) return;
+  editingRedditFeed = editFeed || null;
+  const redditModalTitle = redditModalOverlay.querySelector('.public-access-title h2');
+  const redditSubmitText = btnSubmitRedditModal?.querySelector('.btn-text');
+  if (redditModalTitle) {
+    redditModalTitle.textContent = editingRedditFeed ? 'Reconfigure Reddit Feed' : 'Reddit Feed Builder';
+  }
+  if (redditSubmitText) {
+    redditSubmitText.textContent = editingRedditFeed ? 'Save Feed Setup' : 'Add Reddit Feed';
+  }
   if (redditModalError) {
     redditModalError.style.display = 'none';
     redditModalError.textContent = '';
   }
   userCustomizedAlias = false;
-  if (redditDirectLink) redditDirectLink.checked = false;
+  if (redditDirectLink) redditDirectLink.checked = Boolean(editingRedditFeed && editingRedditFeed.directExternalLink);
 
   selectedFlairs = [];
   selectedKeywords = [];
@@ -2186,23 +2295,36 @@ async function openRedditModal(initialUrl = '') {
   isManualQueryEditing = false;
   if (redditFlairInput) redditFlairInput.value = '';
   if (redditKeywordInput) redditKeywordInput.value = '';
+  if (redditSubName) redditSubName.value = '';
+  if (redditSearchSub) redditSearchSub.value = '';
+  if (redditSearchQuery) redditSearchQuery.value = '';
+  if (redditUserName) redditUserName.value = '';
+  if (redditPasteUrl) redditPasteUrl.value = '';
+  if (redditCustomAlias) redditCustomAlias.value = '';
+  setActivePill(redditSubSortPills, 'sort', 'hot');
+  setActivePill(redditSubTimeframePills, 'time', 'week');
+  setActivePill(redditSearchSortPills, 'sort', 'new');
+  setActivePill(redditSearchTimeframePills, 'time', 'all');
+  setActivePill(redditUserSortPills, 'sort', 'submitted');
   redditFlairModeRadios.forEach((r) => {
     r.checked = (r.value === 'OR');
   });
 
-  const urlToParse = initialUrl || (inputUrl ? inputUrl.value.trim() : '');
+  const urlToParse = initialUrl || (editingRedditFeed ? (editingRedditFeed.fullUrl || editingRedditFeed.url || '') : (inputUrl ? inputUrl.value.trim() : ''));
   if (urlToParse && (urlToParse.includes('reddit.com') || /^r\/|^u\//i.test(urlToParse))) {
     try {
       const parsed = await window.api.parseRedditUrl(urlToParse);
       if (parsed) {
-        if (parsed.type === 'subreddit') {
+        const parsedType = parsed.redditType || parsed.type;
+        const parsedTarget = parsed.subName || parsed.targetName || '';
+        if (parsedType === 'subreddit') {
           switchRedditTab('subreddit');
-          if (redditSubName) redditSubName.value = parsed.targetName || '';
+          if (redditSubName) redditSubName.value = parsedTarget;
           if (parsed.sort) setActivePill(redditSubSortPills, 'sort', parsed.sort);
           if (parsed.timeframe) setActivePill(redditSubTimeframePills, 'time', parsed.timeframe);
-        } else if (parsed.type === 'search') {
+        } else if (parsedType === 'search') {
           switchRedditTab('search');
-          if (redditSearchSub) redditSearchSub.value = parsed.targetName || '';
+          if (redditSearchSub) redditSearchSub.value = parsedTarget === 'all' ? '' : parsedTarget;
           if (parsed.query) {
             if (redditSearchQuery) redditSearchQuery.value = parsed.query;
             const extracted = extractTagsFromQuery(parsed.query);
@@ -2219,16 +2341,17 @@ async function openRedditModal(initialUrl = '') {
           }
           if (parsed.sort) setActivePill(redditSearchSortPills, 'sort', parsed.sort);
           if (parsed.timeframe) setActivePill(redditSearchTimeframePills, 'time', parsed.timeframe);
-        } else if (parsed.type === 'user') {
+        } else if (parsedType === 'user') {
           switchRedditTab('user');
-          if (redditUserName) redditUserName.value = parsed.targetName || '';
+          if (redditUserName) redditUserName.value = parsedTarget.replace(/^u\//i, '');
           if (parsed.sort) setActivePill(redditUserSortPills, 'sort', parsed.sort);
         } else {
           switchRedditTab('direct');
           if (redditPasteUrl) redditPasteUrl.value = urlToParse;
         }
-        if (parsed.alias && redditCustomAlias) {
-          redditCustomAlias.value = parsed.alias;
+        const initialAlias = (editingRedditFeed && editingRedditFeed.alias) || parsed.alias;
+        if (initialAlias && redditCustomAlias) {
+          redditCustomAlias.value = initialAlias;
           userCustomizedAlias = true;
         }
       }
@@ -2236,7 +2359,13 @@ async function openRedditModal(initialUrl = '') {
       // Fallback: direct tab
       switchRedditTab('direct');
       if (redditPasteUrl) redditPasteUrl.value = urlToParse;
+      if (editingRedditFeed && editingRedditFeed.alias && redditCustomAlias) {
+        redditCustomAlias.value = editingRedditFeed.alias;
+        userCustomizedAlias = true;
+      }
     }
+  } else {
+    switchRedditTab('subreddit');
   }
 
   renderFlairTags();
@@ -2254,6 +2383,7 @@ async function openRedditModal(initialUrl = '') {
 }
 
 function closeRedditModal() {
+  editingRedditFeed = null;
   if (redditModalOverlay) redditModalOverlay.style.display = 'none';
 }
 
@@ -2427,38 +2557,44 @@ function setupRedditModal() {
 
     const alias = (redditCustomAlias ? redditCustomAlias.value : '').trim() || undefined;
     const directExternalLink = Boolean(redditDirectLink && redditDirectLink.checked);
+    const isEditing = Boolean(editingRedditFeed);
 
     btnSubmitRedditModal.disabled = true;
     const spinner = btnSubmitRedditModal.querySelector('.btn-spinner');
     const textSpan = btnSubmitRedditModal.querySelector('.btn-text');
     if (spinner) spinner.style.display = 'inline-block';
-    if (textSpan) textSpan.textContent = 'Adding Feed…';
+    if (textSpan) textSpan.textContent = isEditing ? 'Saving Setup…' : 'Adding Feed…';
 
     try {
-      await window.api.addFeed({
+      const payload = {
         targetUrl,
         fullUrl: targetUrl,
         alias,
         directExternalLink,
         category: 'Reddit',
-        platform: 'reddit'
-      });
+        platform: 'reddit',
+      };
+      if (isEditing) {
+        await window.api.reconfigureFeed(editingRedditFeed.username, 'reddit', payload);
+      } else {
+        await window.api.addFeed(payload);
+      }
       closeRedditModal();
       await renderFeeds();
-      toast('Reddit feed added successfully!', 'success');
-      if (inputUrl && inputUrl.value.includes('reddit.com')) {
+      toast(isEditing ? 'Reddit feed setup updated!' : 'Reddit feed added successfully!', 'success');
+      if (!isEditing && inputUrl && inputUrl.value.includes('reddit.com')) {
         inputUrl.value = '';
       }
     } catch (err) {
       if (redditModalError) {
-        redditModalError.textContent = err.message || 'Failed to add Reddit feed.';
+        redditModalError.textContent = err.message || (isEditing ? 'Failed to update Reddit feed.' : 'Failed to add Reddit feed.');
         redditModalError.style.display = 'block';
       }
-      toast(err.message || 'Failed to add Reddit feed', 'error');
+      toast(err.message || (isEditing ? 'Failed to update Reddit feed' : 'Failed to add Reddit feed'), 'error');
     } finally {
       btnSubmitRedditModal.disabled = false;
       if (spinner) spinner.style.display = 'none';
-      if (textSpan) textSpan.textContent = 'Add Reddit Feed';
+      if (textSpan) textSpan.textContent = editingRedditFeed ? 'Save Feed Setup' : 'Add Reddit Feed';
     }
   });
 
@@ -2485,6 +2621,7 @@ const btnLoadTelegramChannels = $('#btn-load-telegram-channels');
 const telegramChannelsPicker = $('#telegram-channels-picker');
 
 let activeTelegramTab = 'public';
+let editingTelegramFeed = null;
 
 function updateTelegramModalAuthUI() {
   if (btnTelegramModalLogin) {
@@ -2511,25 +2648,54 @@ function switchTelegramTab(mode) {
   }
 }
 
-function openTelegramModal() {
+function openTelegramModal(editFeed = null) {
   if (!telegramModalOverlay) return;
+  editingTelegramFeed = editFeed || null;
+  const tgModalTitle = telegramModalOverlay.querySelector('.public-access-title h2');
+  const tgSubmitText = btnSubmitTelegramModal?.querySelector('.btn-text');
+  if (tgModalTitle) {
+    tgModalTitle.textContent = editingTelegramFeed ? 'Reconfigure Telegram Feed' : 'Telegram Channel Feed';
+  }
+  if (tgSubmitText) {
+    tgSubmitText.textContent = editingTelegramFeed ? 'Save Feed Setup' : 'Add Telegram Feed';
+  }
   if (telegramModalError) {
     telegramModalError.style.display = 'none';
     telegramModalError.textContent = '';
   }
+  if (telegramPublicInput) telegramPublicInput.value = '';
+  if (telegramPrivateInput) telegramPrivateInput.value = '';
+  if (telegramCustomAlias) telegramCustomAlias.value = '';
   updateTelegramModalAuthUI();
 
-  const prefill = inputUrl ? inputUrl.value.trim() : '';
-  if (prefill && (prefill.includes('t.me/') || prefill.includes('telegram.'))) {
-    if (prefill.includes('/c/') || prefill.includes('/+') || prefill.includes('joinchat/') || prefill.includes('#-')) {
+  if (editingTelegramFeed) {
+    const isPriv = Boolean(
+      editingTelegramFeed.isPrivate ||
+      String(editingTelegramFeed.username || '').startsWith('c/') ||
+      String(editingTelegramFeed.username || '').startsWith('invite/')
+    );
+    const existingUrl = editingTelegramFeed.fullUrl || editingTelegramFeed.url || '';
+    if (isPriv) {
       switchTelegramTab('private');
-      if (telegramPrivateInput) telegramPrivateInput.value = prefill;
+      if (telegramPrivateInput) telegramPrivateInput.value = existingUrl;
     } else {
       switchTelegramTab('public');
-      if (telegramPublicInput) telegramPublicInput.value = prefill;
+      if (telegramPublicInput) telegramPublicInput.value = existingUrl;
     }
+    if (telegramCustomAlias) telegramCustomAlias.value = editingTelegramFeed.alias || '';
   } else {
-    switchTelegramTab('public');
+    const prefill = inputUrl ? inputUrl.value.trim() : '';
+    if (prefill && (prefill.includes('t.me/') || prefill.includes('telegram.'))) {
+      if (prefill.includes('/c/') || prefill.includes('/+') || prefill.includes('joinchat/') || prefill.includes('#-')) {
+        switchTelegramTab('private');
+        if (telegramPrivateInput) telegramPrivateInput.value = prefill;
+      } else {
+        switchTelegramTab('public');
+        if (telegramPublicInput) telegramPublicInput.value = prefill;
+      }
+    } else {
+      switchTelegramTab('public');
+    }
   }
 
   telegramModalOverlay.style.display = 'flex';
@@ -2540,6 +2706,7 @@ function openTelegramModal() {
 }
 
 function closeTelegramModal() {
+  editingTelegramFeed = null;
   if (telegramModalOverlay) telegramModalOverlay.style.display = 'none';
 }
 
@@ -2650,34 +2817,40 @@ function setupTelegramModal() {
     }
 
     const alias = (telegramCustomAlias ? telegramCustomAlias.value.trim() : '') || undefined;
+    const isEditing = Boolean(editingTelegramFeed);
 
     btnSubmitTelegramModal.disabled = true;
     const spinner = btnSubmitTelegramModal.querySelector('.btn-spinner');
     const textSpan = btnSubmitTelegramModal.querySelector('.btn-text');
     if (spinner) spinner.style.display = 'inline-block';
-    if (textSpan) textSpan.textContent = 'Adding Feed…';
+    if (textSpan) textSpan.textContent = isEditing ? 'Saving Setup…' : 'Adding Feed…';
 
     try {
-      await window.api.addFeed(alias ? { url: rawTarget, alias } : rawTarget);
+      const payload = alias ? { url: rawTarget, alias } : rawTarget;
+      if (isEditing) {
+        await window.api.reconfigureFeed(editingTelegramFeed.username, 'telegram', payload);
+      } else {
+        await window.api.addFeed(payload);
+      }
       closeTelegramModal();
       if (telegramPublicInput) telegramPublicInput.value = '';
       if (telegramPrivateInput) telegramPrivateInput.value = '';
       if (telegramCustomAlias) telegramCustomAlias.value = '';
-      if (inputUrl && (inputUrl.value.includes('t.me') || inputUrl.value.includes('telegram'))) {
+      if (!isEditing && inputUrl && (inputUrl.value.includes('t.me') || inputUrl.value.includes('telegram'))) {
         inputUrl.value = '';
       }
       await renderFeeds();
-      toast('Telegram channel feed added!', 'success');
+      toast(isEditing ? 'Telegram feed setup updated!' : 'Telegram channel feed added!', 'success');
     } catch (err) {
       if (telegramModalError) {
-        telegramModalError.textContent = err.message || 'Failed to add Telegram feed.';
+        telegramModalError.textContent = err.message || (isEditing ? 'Failed to update Telegram feed.' : 'Failed to add Telegram feed.');
         telegramModalError.style.display = 'block';
       }
-      toast(err.message || 'Failed to add Telegram feed', 'error');
+      toast(err.message || (isEditing ? 'Failed to update Telegram feed' : 'Failed to add Telegram feed'), 'error');
     } finally {
       btnSubmitTelegramModal.disabled = false;
       if (spinner) spinner.style.display = 'none';
-      if (textSpan) textSpan.textContent = 'Add Telegram Feed';
+      if (textSpan) textSpan.textContent = editingTelegramFeed ? 'Save Feed Setup' : 'Add Telegram Feed';
     }
   });
 }
@@ -2701,6 +2874,7 @@ const calendarPreviewUrl = $('#calendar-preview-url');
 const calendarModalError = $('#calendar-modal-error');
 
 let activeCalendarTab = 'online';
+let editingCalendarFeed = null;
 
 function switchCalendarTab(mode) {
   activeCalendarTab = mode;
@@ -2741,15 +2915,39 @@ async function updateCalendarPreview() {
   }
 }
 
-function openCalendarModal() {
+function openCalendarModal(editFeed = null) {
   if (!calendarModalOverlay) return;
+  editingCalendarFeed = editFeed || null;
+  const calModalTitle = calendarModalOverlay.querySelector('.public-access-title h2');
+  const calSubmitText = btnSubmitCalendarModal?.querySelector('.btn-text');
+  if (calModalTitle) {
+    calModalTitle.textContent = editingCalendarFeed ? 'Reconfigure Calendar Feed' : 'Calendar to RSS Feed';
+  }
+  if (calSubmitText) {
+    calSubmitText.textContent = editingCalendarFeed ? 'Save Feed Setup' : 'Add Calendar Feed';
+  }
   if (calendarModalError) {
     calendarModalError.style.display = 'none';
     calendarModalError.textContent = '';
   }
+  if (calendarUrlInput) calendarUrlInput.value = '';
+  if (calendarFileInput) calendarFileInput.value = '';
+  if (calendarCustomAlias) calendarCustomAlias.value = '';
 
-  const prefill = inputUrl ? inputUrl.value.trim() : '';
-  if (prefill && (prefill.endsWith('.ics') || prefill.includes('calendar.google.com') || prefill.includes('outlook.') || prefill.startsWith('webcal'))) {
+  const prefill = editingCalendarFeed
+    ? (editingCalendarFeed.fullUrl || editingCalendarFeed.url || '')
+    : (inputUrl ? inputUrl.value.trim() : '');
+
+  if (editingCalendarFeed) {
+    if (prefill.startsWith('/') || prefill.startsWith('file://') || /^[a-zA-Z]:[\\/]/.test(prefill)) {
+      switchCalendarTab('file');
+      if (calendarFileInput) calendarFileInput.value = prefill;
+    } else {
+      switchCalendarTab('online');
+      if (calendarUrlInput) calendarUrlInput.value = prefill;
+    }
+    if (calendarCustomAlias) calendarCustomAlias.value = editingCalendarFeed.alias || '';
+  } else if (prefill && (prefill.endsWith('.ics') || prefill.includes('calendar.google.com') || prefill.includes('outlook.') || prefill.startsWith('webcal'))) {
     if (prefill.startsWith('/') || prefill.startsWith('file://') || /^[a-zA-Z]:[\\/]/.test(prefill)) {
       switchCalendarTab('file');
       if (calendarFileInput) calendarFileInput.value = prefill;
@@ -2770,6 +2968,7 @@ function openCalendarModal() {
 }
 
 function closeCalendarModal() {
+  editingCalendarFeed = null;
   if (calendarModalOverlay) calendarModalOverlay.style.display = 'none';
 }
 
@@ -2832,37 +3031,185 @@ function setupCalendarModal() {
     }
 
     const alias = (calendarCustomAlias ? calendarCustomAlias.value.trim() : '') || undefined;
+    const isEditing = Boolean(editingCalendarFeed);
 
     btnSubmitCalendarModal.disabled = true;
     const spinner = btnSubmitCalendarModal.querySelector('.btn-spinner');
     const textSpan = btnSubmitCalendarModal.querySelector('.btn-text');
     if (spinner) spinner.style.display = 'inline-block';
-    if (textSpan) textSpan.textContent = 'Adding Feed…';
+    if (textSpan) textSpan.textContent = isEditing ? 'Saving Setup…' : 'Adding Feed…';
 
     try {
-      await window.api.addFeed({
+      const payload = {
         url: rawTarget,
         targetUrl: rawTarget,
         alias,
         platform: 'calendar',
-      });
+      };
+      if (isEditing) {
+        await window.api.reconfigureFeed(editingCalendarFeed.username, 'calendar', payload);
+      } else {
+        await window.api.addFeed(payload);
+      }
       closeCalendarModal();
       if (calendarUrlInput) calendarUrlInput.value = '';
       if (calendarFileInput) calendarFileInput.value = '';
       if (calendarCustomAlias) calendarCustomAlias.value = '';
-      if (inputUrl) inputUrl.value = '';
+      if (!isEditing && inputUrl) inputUrl.value = '';
       await renderFeeds();
-      toast('Calendar feed added!', 'success');
+      toast(isEditing ? 'Calendar feed setup updated!' : 'Calendar feed added!', 'success');
     } catch (err) {
       if (calendarModalError) {
-        calendarModalError.textContent = err.message || 'Failed to add Calendar feed.';
+        calendarModalError.textContent = err.message || (isEditing ? 'Failed to update Calendar feed.' : 'Failed to add Calendar feed.');
         calendarModalError.style.display = 'block';
       }
-      toast(err.message || 'Failed to add Calendar feed', 'error');
+      toast(err.message || (isEditing ? 'Failed to update Calendar feed' : 'Failed to add Calendar feed'), 'error');
     } finally {
       btnSubmitCalendarModal.disabled = false;
       if (spinner) spinner.style.display = 'none';
-      if (textSpan) textSpan.textContent = 'Add Calendar Feed';
+      if (textSpan) textSpan.textContent = editingCalendarFeed ? 'Save Feed Setup' : 'Add Calendar Feed';
+    }
+  });
+}
+
+// ── Reconfigure Feed Modal (URL-based feeds) ────────────────────────────
+
+const reconfigureModalOverlay = $('#reconfigure-modal');
+const reconfigureModalTitle = $('#reconfigure-modal-title');
+const btnCloseReconfigureModal = $('#btn-close-reconfigure-modal');
+const btnCancelReconfigureModal = $('#btn-cancel-reconfigure-modal');
+const btnSubmitReconfigureModal = $('#btn-submit-reconfigure-modal');
+const reconfigureUrlInput = $('#reconfigure-url-input');
+const reconfigureUrlHint = $('#reconfigure-url-hint');
+const reconfigureAliasInput = $('#reconfigure-alias-input');
+const reconfigureModalError = $('#reconfigure-modal-error');
+
+let editingGenericFeed = null;
+
+function openReconfigureModal(feed) {
+  if (!reconfigureModalOverlay || !feed) return;
+  editingGenericFeed = feed;
+  const plat = feed.platform || 'instagram';
+  const platLabel = plat === 'twitter' ? 'Twitter / X' :
+    plat === 'facebook' ? 'Facebook' :
+    plat === 'linkedin' ? 'LinkedIn' :
+    plat === 'txt' ? 'Text (.txt)' : 'Instagram';
+
+  if (reconfigureModalTitle) {
+    reconfigureModalTitle.textContent = `Reconfigure ${platLabel} Feed`;
+  }
+  if (reconfigureUrlInput) {
+    reconfigureUrlInput.value = feed.fullUrl || feed.url || '';
+  }
+  if (reconfigureAliasInput) {
+    reconfigureAliasInput.value = feed.alias || '';
+  }
+  if (reconfigureUrlHint) {
+    reconfigureUrlHint.textContent = plat === 'facebook'
+      ? 'Update the Facebook page, group, or events URL (including sub-tabs like /events or /discussion). Your RSS feed link stays the same.'
+      : plat === 'txt'
+        ? 'Update the .txt changelog URL. Your RSS feed link stays the same.'
+        : 'Update the source URL or profile handle. Your RSS feed link, filters, and boost settings are preserved.';
+  }
+  if (reconfigureModalError) {
+    reconfigureModalError.style.display = 'none';
+    reconfigureModalError.textContent = '';
+  }
+
+  reconfigureModalOverlay.style.display = 'flex';
+  setTimeout(() => {
+    if (reconfigureUrlInput) {
+      reconfigureUrlInput.focus();
+      reconfigureUrlInput.select();
+    }
+  }, 80);
+}
+
+function closeReconfigureModal() {
+  editingGenericFeed = null;
+  if (reconfigureModalOverlay) reconfigureModalOverlay.style.display = 'none';
+}
+
+function setupReconfigureModal() {
+  if (!reconfigureModalOverlay) return;
+
+  btnCloseReconfigureModal?.addEventListener('click', closeReconfigureModal);
+  btnCancelReconfigureModal?.addEventListener('click', closeReconfigureModal);
+
+  reconfigureModalOverlay.addEventListener('click', (e) => {
+    if (e.target === reconfigureModalOverlay) closeReconfigureModal();
+  });
+
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && reconfigureModalOverlay.style.display !== 'none') {
+      closeReconfigureModal();
+    }
+  });
+
+  const submitReconfigure = async () => {
+    if (!editingGenericFeed) return;
+    if (reconfigureModalError) {
+      reconfigureModalError.style.display = 'none';
+      reconfigureModalError.textContent = '';
+    }
+
+    const rawUrl = (reconfigureUrlInput ? reconfigureUrlInput.value.trim() : '');
+    if (!rawUrl) {
+      if (reconfigureModalError) {
+        reconfigureModalError.textContent = 'Please enter a valid URL or handle.';
+        reconfigureModalError.style.display = 'block';
+      }
+      reconfigureUrlInput?.focus();
+      return;
+    }
+
+    const alias = (reconfigureAliasInput ? reconfigureAliasInput.value.trim() : '') || undefined;
+    const origFeed = editingGenericFeed;
+
+    btnSubmitReconfigureModal.disabled = true;
+    const spinner = btnSubmitReconfigureModal.querySelector('.btn-spinner');
+    const textSpan = btnSubmitReconfigureModal.querySelector('.btn-text');
+    if (spinner) spinner.style.display = 'inline-block';
+    if (textSpan) textSpan.textContent = 'Saving Setup…';
+
+    try {
+      await window.api.reconfigureFeed(
+        origFeed.username,
+        origFeed.platform || 'instagram',
+        alias ? { url: rawUrl, alias } : rawUrl
+      );
+      closeReconfigureModal();
+      await renderFeeds();
+      toast('Feed setup updated!', 'success');
+    } catch (err) {
+      const msg = err?.message || 'Failed to update feed setup.';
+      if (msg.includes('cancelled') || msg.includes('closed')) {
+        toast('Setup cancelled', 'info');
+      } else {
+        if (reconfigureModalError) {
+          reconfigureModalError.textContent = msg;
+          reconfigureModalError.style.display = 'block';
+        }
+        toast(msg, 'error');
+      }
+    } finally {
+      btnSubmitReconfigureModal.disabled = false;
+      if (spinner) spinner.style.display = 'none';
+      if (textSpan) textSpan.textContent = 'Save Feed Setup';
+    }
+  };
+
+  btnSubmitReconfigureModal?.addEventListener('click', submitReconfigure);
+  reconfigureUrlInput?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      submitReconfigure();
+    }
+  });
+  reconfigureAliasInput?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      submitReconfigure();
     }
   });
 }

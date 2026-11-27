@@ -963,6 +963,36 @@ body {
   color: #ececec;
 }
 
+.feed-tab-issues {
+  background: rgba(248, 113, 113, 0.1);
+  border-color: rgba(248, 113, 113, 0.35);
+  color: #fca5a5;
+}
+
+.feed-tab-issues .feed-group-count {
+  background: rgba(248, 113, 113, 0.18);
+  border-color: rgba(248, 113, 113, 0.35);
+  color: #fecaca;
+}
+
+.feed-tab-issues:hover {
+  background: rgba(248, 113, 113, 0.18);
+  border-color: rgba(248, 113, 113, 0.65);
+  color: #fee2e2;
+}
+
+.feed-tab-issues.is-active {
+  background: rgba(248, 113, 113, 0.26);
+  border-color: var(--error);
+  color: #fff;
+}
+
+.feed-tab-issues.is-active .feed-group-count {
+  background: rgba(248, 113, 113, 0.35);
+  border-color: rgba(254, 202, 202, 0.45);
+  color: #fff;
+}
+
 /* ── Feed Card ────────────────────────────────────────────────────────── */
 
 .feed-card {
@@ -1104,11 +1134,11 @@ body {
 }
 
 .feed-actions {
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  grid-template-columns: repeat(2, 30px);
+  align-content: start;
   gap: 6px;
   flex-shrink: 0;
-  justify-content: flex-start;
 }
 
 .feed-action-btn {
@@ -1117,6 +1147,12 @@ body {
   min-height: 30px;
   padding: 0;
   border-radius: 7px;
+}
+
+.feed-actions .btn-reconfigure:hover {
+  background: rgba(99, 102, 241, 0.14);
+  border-color: #818cf8;
+  color: #a5b4fc;
 }
 
 .feed-actions .btn-boost:not(.is-active):hover {
@@ -1194,6 +1230,12 @@ body {
   background: rgba(248, 113, 113, 0.15);
   color: var(--error);
   border: 1px solid rgba(248, 113, 113, 0.3);
+}
+
+.toast.info {
+  background: rgba(148, 163, 184, 0.18);
+  color: #e2e8f0;
+  border: 1px solid rgba(148, 163, 184, 0.35);
 }
 
 @keyframes slideIn {
