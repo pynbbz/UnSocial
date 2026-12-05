@@ -91,7 +91,7 @@ if (!gotTheLock) {
 }
 
 const { scrapeInstagramProfile } = require('./scraper');
-const { scrapeTwitterProfile } = require('./scraper-twitter');
+const { scrapeTwitterProfile, getTwitterProfileUrl, normalizeTwitterUsername } = require('./scraper-twitter');
 const { scrapeFacebookProfile } = require('./scraper-facebook');
 const { scrapeLinkedInProfile } = require('./scraper-linkedin');
 const { scrapeTxtFile } = require('./scraper-txt');
@@ -324,6 +324,7 @@ function startStaleFeedMonitor() {
 
 let refreshTimeout = null;
 let isRefreshing = false;
+let isPostTunnelRefreshing = false;
 let isCustomLoginWindowOpen = false;
 
 const SCRAPE_TIMEOUT_MS = 180_000; // 3-minute hard cap per scrape
@@ -348,7 +349,12 @@ function getEffectiveLastCheckedMs(feed) {
 }
 
 function sortFeedsByRefreshPriority(feeds) {
-  return [...feeds].sort((a, b) => getEffectiveLastCheckedMs(a) - getEffectiveLastCheckedMs(b));
+  return [...feeds].sort((a, b) => {
+    const aPriority = a.needsTwitterAllRefresh ? 1 : 0;
+    const bPriority = b.needsTwitterAllRefresh ? 1 : 0;
+    if (aPriority !== bPriority) return bPriority - aPriority;
+    return getEffectiveLastCheckedMs(a) - getEffectiveLastCheckedMs(b);
+  });
 }
 
 function getRandomInterval(forBoosted = false) {
@@ -380,15 +386,19 @@ function scheduleNextRefresh() {
       const nextFeed = sortFeedsByRefreshPriority(feeds)[0];
       interval = getRandomInterval(!!nextFeed.boosted);
 
-      const oldestTime = getFeedLastCheckedMs(nextFeed);
-      const age = Date.now() - oldestTime;
-      const timeUntilStale = getMaxStaleMs(nextFeed) - age;
+      if (nextFeed.needsTwitterAllRefresh) {
+        interval = 15 * 1000;
+      } else {
+        const oldestTime = getFeedLastCheckedMs(nextFeed);
+        const age = Date.now() - oldestTime;
+        const timeUntilStale = getMaxStaleMs(nextFeed) - age;
 
-      const minGap = nextFeed.platform === 'facebook' ? 45 * 1000 : 5 * 1000;
-      if (timeUntilStale <= 0) {
-        interval = minGap;
-      } else if (timeUntilStale < interval) {
-        interval = Math.max(timeUntilStale - 2 * 60 * 1000, minGap);
+        const minGap = nextFeed.platform === 'facebook' ? 45 * 1000 : 5 * 1000;
+        if (timeUntilStale <= 0) {
+          interval = minGap;
+        } else if (timeUntilStale < interval) {
+          interval = Math.max(timeUntilStale - 2 * 60 * 1000, minGap);
+        }
       }
     }
   } catch (err) {
@@ -401,7 +411,7 @@ function scheduleNextRefresh() {
 }
 
 async function refreshOldestFeed() {
-  if (isRefreshing || isCustomLoginWindowOpen) {
+  if (isRefreshing || isPostTunnelRefreshing || isCustomLoginWindowOpen) {
     scheduleNextRefresh();
     return;
   }
@@ -448,6 +458,7 @@ async function refreshOldestFeed() {
     if (idx !== -1) {
       currentFeeds[idx].lastChecked = new Date().toISOString();
       currentFeeds[idx].postCount = feedResult?.postCount ?? profileData.posts.length;
+      delete currentFeeds[idx].needsTwitterAllRefresh;
       const realPosts = profileData.posts.filter(p => !p.timestampEstimated && p.timestamp);
       const postsWithTs = realPosts.length > 0 ? realPosts : profileData.posts.filter(p => p.timestamp);
       currentFeeds[idx].latestPostDate = postsWithTs.length > 0
@@ -479,6 +490,7 @@ async function refreshOldestFeed() {
         const idx = currentFeeds.findIndex(f => f.username === feed.username && (f.platform || 'instagram') === (feed.platform || 'instagram'));
         if (idx !== -1) {
           currentFeeds[idx].lastChecked = new Date().toISOString();
+          delete currentFeeds[idx].needsTwitterAllRefresh;
           store.set('feeds', currentFeeds);
           console.log(`[Smart-refresh] Moved @${feed.username} to back of queue after failure`);
         }
@@ -493,9 +505,92 @@ async function refreshOldestFeed() {
   }
 }
 
+// ── Startup Feed Migrations ────────────────────────────────────────────────
+
+/**
+ * Migrate any existing Twitter/X feeds from the legacy https://x.com/<user> URL
+ * to the unified https://x.com/<user>/all timeline URL (posts, replies, and reposts).
+ * Runs idempotently on startup so previously added Twitter feeds automatically adopt
+ * the new URL structure upon updating the app.
+ */
+async function migrateExistingTwitterFeeds() {
+  try {
+    const feeds = store.get('feeds') || [];
+    if (!Array.isArray(feeds) || feeds.length === 0) return;
+
+    const migrated = [];
+    let changed = false;
+
+    for (const feed of feeds) {
+      const isTwitterFeed =
+        feed.platform === 'twitter' ||
+        (!feed.platform && typeof feed.url === 'string' && /^https?:\/\/(?:(?:www|mobile)\.)?(?:x|twitter)\.com\//i.test(feed.url));
+      if (!isTwitterFeed) continue;
+
+      const cleanUsername = normalizeTwitterUsername(feed.username || feed.url || feed.fullUrl);
+      if (!cleanUsername) continue;
+
+      const targetUrl = getTwitterProfileUrl(cleanUsername);
+      const needsUpdate =
+        feed.platform !== 'twitter' ||
+        feed.username !== cleanUsername ||
+        feed.url !== targetUrl ||
+        feed.fullUrl !== targetUrl;
+
+      if (needsUpdate) {
+        if (!feed.feedKey) {
+          feed.feedKey = cleanUsername
+            .replace(/[^a-zA-Z0-9_-]/g, '-')
+            .replace(/-+/g, '-')
+            .replace(/^-|-$/g, '');
+        }
+        feed.platform = 'twitter';
+        feed.username = cleanUsername;
+        feed.url = targetUrl;
+        feed.fullUrl = targetUrl;
+        feed.needsTwitterAllRefresh = true;
+        changed = true;
+        migrated.push({ ...feed });
+      }
+    }
+
+    if (!changed) return;
+
+    store.set('feeds', feeds);
+    console.log(`[Migration] Updated ${migrated.length} existing Twitter/X feed(s) to use /all profile URL`);
+
+    // Update cached .data.json and regenerate RSS/Atom XML so feed links point to /all immediately
+    const feedDir = getFeedDir();
+    for (const feed of migrated) {
+      try {
+        const feedKey = (feed.feedKey || feed.username).replace(/\//g, '-');
+        const dataFile = path.join(feedDir, `${feedKey}.data.json`);
+        if (fs.existsSync(dataFile)) {
+          const cachedData = JSON.parse(fs.readFileSync(dataFile, 'utf8'));
+          if (cachedData && Array.isArray(cachedData.posts)) {
+            cachedData.username = feed.username;
+            cachedData.feedKey = feedKey;
+            cachedData.alias = feed.alias;
+            cachedData.fullUrl = feed.fullUrl;
+            cachedData.siteUrl = feed.url;
+            cachedData.filterKeywords = feed.filterKeywords || [];
+            await generateFeed(feedKey, cachedData, store, 'twitter');
+          }
+        }
+      } catch (err) {
+        console.error(`[Migration] Failed to update cached feed XML for @${feed.username}:`, err.message);
+      }
+    }
+  } catch (err) {
+    console.error('[Migration] Failed to migrate existing Twitter/X feeds:', err.message);
+  }
+}
+
 // ── App Lifecycle ──────────────────────────────────────────────────────────
 
 app.whenReady().then(async () => {
+  await migrateExistingTwitterFeeds();
+
   // Persist cookies across restarts
   const ses = session.defaultSession;
   const realisticUA = getRealisticUserAgent();
@@ -640,6 +735,8 @@ app.whenReady().then(async () => {
         if (tState.status === 'running') {
           clearInterval(tunnelPollInterval);
           console.log('[Tunnel] Connected — refreshing all feeds');
+          isPostTunnelRefreshing = true;
+          try {
           const feedsSnapshot = store.get('feeds');
           for (const feed of feedsSnapshot) {
             // Re-check the live store: a login failure on one feed pauses every feed on that domain.
@@ -671,6 +768,7 @@ app.whenReady().then(async () => {
               if (idx !== -1) {
                 currentFeeds[idx].lastChecked = new Date().toISOString();
                 currentFeeds[idx].postCount = genResult?.postCount ?? profileData.posts.length;
+                delete currentFeeds[idx].needsTwitterAllRefresh;
                 const realPostsT = profileData.posts.filter(p => !p.timestampEstimated && p.timestamp);
                 const postsWithTsT = realPostsT.length > 0 ? realPostsT : profileData.posts.filter(p => p.timestamp);
                 currentFeeds[idx].latestPostDate = postsWithTsT.length > 0
@@ -690,6 +788,9 @@ app.whenReady().then(async () => {
             mainWindow.webContents.send('feeds-updated');
           }
           console.log('[Post-tunnel refresh] Done.');
+          } finally {
+            isPostTunnelRefreshing = false;
+          }
         }
         if (tunnelPollAttempts > 60) { // give up after ~60s
           clearInterval(tunnelPollInterval);
@@ -1792,8 +1893,9 @@ async function addFeedCore(input) {
   if (!parsed) throw new Error('Invalid URL or username. Supported: Telegram, Reddit, Calendar (.ics / Google / Outlook), Instagram, Twitter/X, Facebook, LinkedIn, any website URL, or .txt URLs');
 
   let { username, platform } = parsed;
-
-  // Custom websites get routed to the wizard flow
+  if (platform === 'twitter') {
+    username = normalizeTwitterUsername(username);
+  }
   if (platform === 'custom') {
     return await handleAddCustomFeed(parsed);
   }
@@ -1854,7 +1956,7 @@ async function addFeedCore(input) {
   const isOrg = Boolean(username && typeof username === 'string' && (username.startsWith('company/') || username.startsWith('showcase/') || username.startsWith('school/')));
   const isPrivateTg = platform === 'telegram' && Boolean(profileData.isPrivate ?? parsed.isPrivate ?? username.startsWith('c/'));
   const profileUrls = {
-    twitter: `https://x.com/${username}`,
+    twitter: getTwitterProfileUrl(username),
     facebook: `https://www.facebook.com/${username}`,
     instagram: `https://www.instagram.com/${username}/`,
     linkedin: isOrg ? `https://www.linkedin.com/${username}` : `https://www.linkedin.com/in/${username}`,
@@ -1891,7 +1993,9 @@ async function addFeedCore(input) {
     calendarProviderLabel: platform === 'calendar' ? (profileData.calendarProviderLabel || parsed.calendarProviderLabel || 'Calendar') : undefined,
     siteUrl: platform === 'calendar' ? (profileData.siteUrl || parsed.siteUrl || parsed.fullUrl) : undefined,
     subTab: parsed.subTab || null,
-    fullUrl: parsed.fullUrl || (platform === 'txt' || platform === 'reddit' || platform === 'telegram' || platform === 'calendar' ? profileUrls[platform] : null),
+    fullUrl: platform === 'twitter'
+      ? profileUrls.twitter
+      : (parsed.fullUrl || (platform === 'txt' || platform === 'reddit' || platform === 'telegram' || platform === 'calendar' ? profileUrls[platform] : null)),
     alias: defaultAlias,
     directExternalLink: Boolean(parsed.directExternalLink),
     filterKeywords: parsed.filterKeywords || [],
@@ -1974,6 +2078,9 @@ async function reconfigureFeedCore(oldUsername, oldPlatform, input) {
   }
 
   let { username, platform } = parsed;
+  if (platform === 'twitter') {
+    username = normalizeTwitterUsername(username);
+  }
 
   // Custom websites get routed to the custom reconfigure wizard flow
   if (platform === 'custom') {
@@ -2031,7 +2138,7 @@ async function reconfigureFeedCore(oldUsername, oldPlatform, input) {
   const isOrg = Boolean(username && typeof username === 'string' && (username.startsWith('company/') || username.startsWith('showcase/') || username.startsWith('school/')));
   const isPrivateTg = platform === 'telegram' && Boolean(profileData.isPrivate ?? parsed.isPrivate ?? username.startsWith('c/'));
   const profileUrls = {
-    twitter: `https://x.com/${username}`,
+    twitter: getTwitterProfileUrl(username),
     facebook: `https://www.facebook.com/${username}`,
     instagram: `https://www.instagram.com/${username}/`,
     linkedin: isOrg ? `https://www.linkedin.com/${username}` : `https://www.linkedin.com/in/${username}`,
@@ -2073,7 +2180,9 @@ async function reconfigureFeedCore(oldUsername, oldPlatform, input) {
     calendarProviderLabel: platform === 'calendar' ? (profileData.calendarProviderLabel || parsed.calendarProviderLabel || 'Calendar') : undefined,
     siteUrl: platform === 'calendar' ? (profileData.siteUrl || parsed.siteUrl || parsed.fullUrl) : undefined,
     subTab: parsed.subTab || null,
-    fullUrl: parsed.fullUrl || (platform === 'txt' || platform === 'reddit' || platform === 'telegram' || platform === 'calendar' ? profileUrls[platform] : null),
+    fullUrl: platform === 'twitter'
+      ? profileUrls.twitter
+      : (parsed.fullUrl || (platform === 'txt' || platform === 'reddit' || platform === 'telegram' || platform === 'calendar' ? profileUrls[platform] : null)),
     alias: resolvedAlias,
     directExternalLink: typeof parsed.directExternalLink === 'boolean'
       ? parsed.directExternalLink
@@ -2517,6 +2626,7 @@ async function renameFeedCore(username, platform, newAlias, filterKeywords, uses
       }
 
       if (profileData && Array.isArray(profileData.posts)) {
+        profileData.username = targetFeed.username;
         profileData.feedKey = targetFeed.feedKey;
         profileData.alias = targetFeed.alias;
         profileData.fullUrl = targetFeed.fullUrl || targetFeed.url;
@@ -2627,8 +2737,9 @@ async function refreshFeedCore(username, platform) {
 
   const feeds = store.get('feeds').map((f) => {
     if (f.username === username && (f.platform || 'instagram') === platform) {
+      const { needsTwitterAllRefresh: _clearedMigrationFlag, ...restFeed } = f;
       return {
-        ...f,
+        ...restFeed,
         lastChecked: new Date().toISOString(),
         postCount: genResultRef?.postCount ?? profileData.posts.length,
         latestPostDate: latestPostDate || f.latestPostDate || null,
@@ -2720,6 +2831,7 @@ async function refreshAllCore() {
       if (idx !== -1) {
         currentFeeds[idx].lastChecked = new Date().toISOString();
         currentFeeds[idx].postCount = genResultAll?.postCount ?? profileData.posts.length;
+        delete currentFeeds[idx].needsTwitterAllRefresh;
         if (platform === 'custom') {
           currentFeeds[idx].loginError = false;
           currentFeeds[idx].lastError = null;
@@ -3211,9 +3323,11 @@ ipcMain.handle('export-opml', (_e, groups, tunnelDomain) => {
         const isOrg = feed.username.startsWith('company/') || feed.username.startsWith('showcase/') || feed.username.startsWith('school/');
         const htmlUrl = (feed.platform === 'txt' || feed.platform === 'custom' || feed.platform === 'reddit' || feed.platform === 'telegram' || feed.platform === 'calendar')
           ? (feed.siteUrl || feed.fullUrl || feed.url || `${platformUrlBase[category] || ''}${feed.username}`)
-          : feed.platform === 'linkedin'
-            ? (isOrg ? `https://www.linkedin.com/${feed.username}/` : `https://www.linkedin.com/in/${feed.username}/`)
-            : `${platformUrlBase[category] || ''}${feed.username}/`;
+          : feed.platform === 'twitter'
+            ? getTwitterProfileUrl(feed.username)
+            : feed.platform === 'linkedin'
+              ? (isOrg ? `https://www.linkedin.com/${feed.username}/` : `https://www.linkedin.com/in/${feed.username}/`)
+              : `${platformUrlBase[category] || ''}${feed.username}/`;
         const title = escapeXml(feed.alias || feed.username);
         outlines += `      <outline text="${title}" title="${title}" type="rss" xmlUrl="${escapeXml(xmlUrl)}" htmlUrl="${escapeXml(htmlUrl)}"/>\n`;
       }
@@ -3461,14 +3575,14 @@ function parseProfileInput(input) {
     return { username: page, platform: 'facebook' };
   }
 
-  // Twitter / X URL: https://x.com/username or https://twitter.com/username
+  // Twitter / X URL: https://x.com/username, https://x.com/username/all, or https://twitter.com/username
   const twitterMatch = input.match(
-    /(?:https?:\/\/)?(?:www\.)?(x|twitter)\.com\/([a-zA-Z0-9_]+)/
+    /(?:https?:\/\/)?(?:(?:www|mobile)\.)?(x|twitter)\.com\/([a-zA-Z0-9_]+)/i
   );
   if (twitterMatch) {
     const user = twitterMatch[2];
-    if (['i', 'home', 'explore', 'search', 'settings', 'messages'].includes(user)) return null;
-    return { username: user, platform: 'twitter' };
+    if (['i', 'home', 'explore', 'search', 'settings', 'messages', 'compose', 'notifications', 'bookmarks', 'lists'].includes(user.toLowerCase())) return null;
+    return { username: user, platform: 'twitter', fullUrl: getTwitterProfileUrl(user) };
   }
 
   // LinkedIn profile URL: https://www.linkedin.com/in/username/ or company page

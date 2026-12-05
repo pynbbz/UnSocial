@@ -3,6 +3,7 @@ const fs = require('fs');
 const path = require('path');
 const { app } = require('electron');
 const { resolveFeedBaseUrl } = require('./feed-url-base');
+const { getTwitterProfileUrl, normalizeTwitterUsername } = require('./scraper-twitter');
 
 /**
  * Generate an RSS/Atom feed XML file for a given profile.
@@ -17,6 +18,12 @@ async function generateFeed(username, profileData, store, platform) {
     fs.mkdirSync(feedDir, { recursive: true });
   }
 
+  const twitterHandle = platform === 'twitter'
+    ? ((profileData && profileData.fullUrl && /(?:x|twitter)\.com\//i.test(profileData.fullUrl)
+        ? normalizeTwitterUsername(profileData.fullUrl)
+        : '') || normalizeTwitterUsername((profileData && profileData.username) || username))
+    : '';
+
   // Platform-specific metadata
   const platformMeta = {
     instagram: {
@@ -25,7 +32,7 @@ async function generateFeed(username, profileData, store, platform) {
       label: 'Instagram',
     },
     twitter: {
-      siteUrl: `https://x.com/${username}`,
+      siteUrl: getTwitterProfileUrl(twitterHandle || username),
       favicon: 'https://abs.twimg.com/icons/apple-touch-icon-192x192.png',
       label: 'Twitter / X',
     },
@@ -87,7 +94,7 @@ async function generateFeed(username, profileData, store, platform) {
   try {
     const dataPath = path.join(feedDir, `${feedKey}.data.json`);
     const dataToSave = {
-      username,
+      username: (platform === 'twitter' && twitterHandle) ? twitterHandle : username,
       platform,
       fullName: profileData.fullName,
       biography: profileData.biography,
