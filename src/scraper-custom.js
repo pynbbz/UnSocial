@@ -403,36 +403,78 @@ function startCustomWizard(siteUrl, parentWindow, options = {}) {
     });
 
     // ── State machine ────────────────────────────────────────────────────
-    let step = 'login';   // login → navigate → select → done
+    let step = isReconfigure ? 'reconfigure' : 'login';   // login → navigate → select → scroll → done (or reconfigure → select/login-only)
     let targetUrl = siteUrl;
     let userMarkedLogin = null; // true | false | null
     let settled = false;
+    let cfPollTimer = null;
+
+    const cleanupCfPoll = () => {
+      if (cfPollTimer) {
+        clearInterval(cfPollTimer);
+        cfPollTimer = null;
+      }
+    };
 
     const finish = (err, result) => {
       if (settled) return;
       settled = true;
+      cleanupCfPoll();
       if (err) reject(err); else resolve(result);
       if (!wizardWin.isDestroyed()) wizardWin.destroy();
     };
 
+    const toolbarOpts = () => ({
+      isReconfigure,
+      existingUsesLogin,
+      wizardTitle,
+      baseSiteUrl: origin,
+      feedPageUrl: siteUrl,
+      onCloudflareActive: () => {
+        if (cfPollTimer || settled) return;
+        cfPollTimer = setInterval(async () => {
+          if (settled || wizardWin.isDestroyed()) {
+            cleanupCfPoll();
+            return;
+          }
+          const stillCf = await isCloudflareChallenge(wizardWin.webContents);
+          if (!stillCf) {
+            cleanupCfPoll();
+            if (step !== 'select' && step !== 'scroll' && step !== 'done') {
+              injectToolbar(wizardWin, step, targetUrl, toolbarOpts()).catch(() => {});
+            }
+          }
+        }, 1500);
+      },
+      onCloudflareCleared: cleanupCfPoll,
+    });
+
     // ── Re-inject toolbar whenever a page finishes loading ──────────────
-    wizardWin.webContents.on('did-finish-load', () => {
-      // After a navigation-loading completes, transition to navigate (with Select Items button)
-      if (step === 'navigate-loading') step = 'navigate';
-      // Update targetUrl to reflect where the browser actually ended up
-      if (step === 'navigate' || step === 'select') {
-        const currentUrl = wizardWin.webContents.getURL();
-        if (currentUrl && !currentUrl.startsWith('about:')) targetUrl = currentUrl;
+    const refreshToolbarIfNeeded = () => {
+      if (step === 'select' || step === 'scroll' || step === 'done') return;
+      const currentUrl = wizardWin.webContents.getURL();
+      if (currentUrl && !currentUrl.startsWith('about:') && (step === 'reconfigure' || step === 'navigate')) {
+        targetUrl = currentUrl;
       }
-      injectToolbar(wizardWin, step, targetUrl, { isReconfigure, existingUsesLogin, wizardTitle }).catch(() => { });
+      injectToolbar(wizardWin, step, targetUrl, toolbarOpts()).catch(() => {});
+    };
+
+    wizardWin.webContents.on('did-finish-load', () => {
+      // After navigation-loading completes, transition back to navigate / reconfigure
+      if (step === 'navigate-loading') step = 'navigate';
+      if (step === 'reconfigure-loading') step = 'reconfigure';
+      refreshToolbarIfNeeded();
     });
     wizardWin.webContents.on('did-navigate', () => {
-      injectToolbar(wizardWin, step, targetUrl, { isReconfigure, existingUsesLogin, wizardTitle }).catch(() => { });
+      refreshToolbarIfNeeded();
+    });
+    wizardWin.webContents.on('did-navigate-in-page', () => {
+      refreshToolbarIfNeeded();
     });
     wizardWin.webContents.on('page-title-updated', (_event, title) => {
       const t = (title || '').toLowerCase();
       if (!t.includes('just a moment') && !t.includes('attention required! | cloudflare')) {
-        injectToolbar(wizardWin, step, targetUrl, { isReconfigure, existingUsesLogin, wizardTitle }).catch(() => { });
+        refreshToolbarIfNeeded();
       }
     });
 
@@ -446,7 +488,7 @@ function startCustomWizard(siteUrl, parentWindow, options = {}) {
             userMarkedLogin = data.usesLogin;
           }
           step = 'navigate';
-          injectToolbar(wizardWin, step, targetUrl, { isReconfigure, existingUsesLogin, wizardTitle }).catch(() => { });
+          injectToolbar(wizardWin, step, targetUrl, toolbarOpts()).catch(() => {});
           break;
         }
 
@@ -454,8 +496,39 @@ function startCustomWizard(siteUrl, parentWindow, options = {}) {
           let nextUrl = String(data || '').trim();
           if (nextUrl && !/^https?:\/\//i.test(nextUrl)) nextUrl = 'https://' + nextUrl;
           targetUrl = nextUrl || targetUrl;
-          step = 'navigate-loading';
+          step = isReconfigure ? 'reconfigure-loading' : 'navigate-loading';
           wizardWin.loadURL(targetUrl);
+          break;
+        }
+
+        case 'go-back': {
+          if (wizardWin.webContents.canGoBack()) wizardWin.webContents.goBack();
+          break;
+        }
+
+        case 'reload-page': {
+          wizardWin.webContents.reload();
+          break;
+        }
+
+        case 'clear-cookies': {
+          const currentUrl = wizardWin.webContents.getURL() || targetUrl;
+          await clearSiteCookiesAndStorage(currentUrl, true);
+          if (siteUrl && siteUrl !== currentUrl) {
+            await clearSiteCookiesAndStorage(siteUrl, true);
+          }
+          step = 'reconfigure-loading';
+          wizardWin.loadURL(origin || siteUrl);
+          break;
+        }
+
+        case 'confirm-login-only': {
+          step = 'done';
+          finish(null, {
+            loginOnly: true,
+            pageUrl: targetUrl,
+            usesLogin: true,
+          });
           break;
         }
 
@@ -467,9 +540,10 @@ function startCustomWizard(siteUrl, parentWindow, options = {}) {
           // page itself shows a logged-in session (logout link). Cookies alone
           // are unreliable — many sites give guests "session" cookies too.
           const pageLogin = await detectLoginState(wizardWin.webContents);
+          const curCookies = await getSiteCookies(targetUrl);
           const defaultUsesLogin = userMarkedLogin !== null
             ? userMarkedLogin
-            : (existingUsesLogin || pageLogin.state === 'logged-in');
+            : (existingUsesLogin || pageLogin.state === 'logged-in' || curCookies.isPhpBBLoggedIn);
           injectSelector(wizardWin, defaultUsesLogin, { isReconfigure, existingFeedName }).catch(() => { });
           break;
         }
@@ -757,37 +831,87 @@ function deriveFeedName(url) {
   }
 }
 
+function isMobilismUrl(url) {
+  if (!url || typeof url !== 'string') return false;
+  return /(?:^|\/\/|\.)mobilism\.(?:org|me|com|net)\b/i.test(url);
+}
+
+function extractMobilismAuthorFromText(text, title = '') {
+  if (!text || typeof text !== 'string') return '';
+  let searchText = text;
+  if (title && typeof title === 'string') {
+    const cleanTitle = title.trim();
+    if (cleanTitle && searchText.trim().startsWith(cleanTitle)) {
+      searchText = searchText.trim().slice(cleanTitle.length);
+    }
+  }
+  const terminator = '(?=\\s*(?:»|\\bon\\s+(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)|\\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\\s+\\d{1,2}|\\s+(?:Today|Yesterday)\\b|\\s+\\d+\\s+(?:second|minute|hour|day|week|month|year)s?\\s+ago|\\s+Less\\s+than\\s+a\\s+minute|\\s+in\\s+|\\s{2,}|\\t|\\r|\\n|$))';
+  const lineRegex = new RegExp(`(?:^|\\r?\\n)\\s*by\\s+([^\\r\\n\\t]+?)${terminator}`, 'i');
+  const inlineRegex = new RegExp(`\\bby\\s+([^\\r\\n\\t]+?)${terminator}`, 'i');
+  const m = searchText.match(lineRegex) || searchText.match(inlineRegex);
+  if (m && m[1]) {
+    const candidate = m[1].trim();
+    if (candidate.length > 0 && candidate.length < 80) {
+      return candidate;
+    }
+  }
+  return '';
+}
+
+function formatMobilismTitle(title, author) {
+  const cleanTitle = String(title || '').trim();
+  const cleanAuthor = String(author || '').replace(/^by\s+/i, '').trim();
+  if (!cleanAuthor || !cleanTitle) return cleanTitle;
+  const escapedAuthor = cleanAuthor.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  if (new RegExp(`^by\\s+${escapedAuthor}\\s*:`, 'i').test(cleanTitle)) {
+    return cleanTitle;
+  }
+  return `by ${cleanAuthor}: ${cleanTitle}`;
+}
+
 function buildProfileData(items, feedName, pageUrl) {
-  const posts = (items || []).map((item, i) => ({
-    id: item.link || `${pageUrl}#item-${i}`,
-    shortcode: `item-${i}`,
-    title: item.title || '',
-    caption: item.text || item.title || '(no title)',
-    timestamp: (function () {
-      if (!item.date) return new Date().toISOString();
-      // Strip IANA timezone annotations like [America/Edmonton] and "@" symbols
-      var cleaned = item.date
-        .replace(/\[.*?\]/g, '')
-        .replace(/^(?:Starts|Ends):\s*/i, '')
-        .replace(/\s*@\s*/g, ' ')
-        .replace(/\b(\d{1,2})(?:st|nd|rd|th)\b/gi, '$1')
-        .replace(/\s+[A-Z]{2,4}$/, '') // strip trailing timezone abbr like MT, EST if Date.parse chokes on it
-        .trim();
-      var d = new Date(cleaned);
-      if (isNaN(d.getTime())) {
-        // Fallback: try parsing without stripping trailing tz
-        d = new Date(item.date.replace(/\[.*?\]/g, '').replace(/\s*@\s*/g, ' ').trim());
-      }
-      return isNaN(d.getTime()) ? new Date().toISOString() : d.toISOString();
-    })(),
-    timestampEstimated: !item.date,
-    imageUrl: item.image || '',
-    isVideo: false,
-    videoUrl: null,
-    likes: 0,
-    comments: 0,
-    permalink: item.link || pageUrl,
-  }));
+  const isMobilism = isMobilismUrl(pageUrl);
+  const posts = (items || []).map((item, i) => {
+    const isMobilismItem = isMobilism || isMobilismUrl(item.link);
+    const rawTitle = item.title || '';
+    const itemAuthor = (item.author && String(item.author).trim()) ||
+      (isMobilismItem ? extractMobilismAuthorFromText(item.text || '', rawTitle) : '');
+    const formattedTitle = (isMobilismItem && itemAuthor && rawTitle)
+      ? formatMobilismTitle(rawTitle, itemAuthor)
+      : rawTitle;
+
+    return {
+      id: item.link || `${pageUrl}#item-${i}`,
+      shortcode: `item-${i}`,
+      title: formattedTitle,
+      caption: item.text || formattedTitle || '(no title)',
+      author: itemAuthor || undefined,
+      timestamp: (function () {
+        if (!item.date) return new Date().toISOString();
+        // Strip IANA timezone annotations like [America/Edmonton] and "@" symbols
+        var cleaned = item.date
+          .replace(/\[.*?\]/g, '')
+          .replace(/^(?:Starts|Ends):\s*/i, '')
+          .replace(/\s*@\s*/g, ' ')
+          .replace(/\b(\d{1,2})(?:st|nd|rd|th)\b/gi, '$1')
+          .replace(/\s+[A-Z]{2,4}$/, '') // strip trailing timezone abbr like MT, EST if Date.parse chokes on it
+          .trim();
+        var d = new Date(cleaned);
+        if (isNaN(d.getTime())) {
+          // Fallback: try parsing without stripping trailing tz
+          d = new Date(item.date.replace(/\[.*?\]/g, '').replace(/\s*@\s*/g, ' ').trim());
+        }
+        return isNaN(d.getTime()) ? new Date().toISOString() : d.toISOString();
+      })(),
+      timestampEstimated: !item.date,
+      imageUrl: item.image || '',
+      isVideo: false,
+      videoUrl: null,
+      likes: 0,
+      comments: 0,
+      permalink: item.link || pageUrl,
+    };
+  });
 
   return {
     fullName: feedName || deriveFeedName(pageUrl),
@@ -800,7 +924,7 @@ function buildProfileData(items, feedName, pageUrl) {
 
 const EXTRACT_ITEM_JS = `
   // Extract meaningful content from a single list-item element
-  var item = { title: '', text: '', link: '', image: '', date: '' };
+  var item = { title: '', text: '', link: '', image: '', date: '', author: '' };
 
   // ── Title: first heading, title-like class, or bold text ──
   var heading = el.querySelector('h1, h2, h3, h4, h5, h6, [class*="title" i], [class*="-name" i], [class*="_name" i], [itemprop="name"]');
@@ -910,13 +1034,85 @@ const EXTRACT_ITEM_JS = `
   if (fullText.length > 0 && fullText !== item.title) {
     item.text = fullText.substring(0, 500);
   }
+
+  // Author: on Mobilism (phpBB), extract the topic/post starter (NOT the last-reply author)
+  try {
+    var isMobilismPage = /(?:^|\\.)mobilism\\.(?:org|me|com|net)$/i.test(location.hostname || '');
+    if (isMobilismPage) {
+      var mobAuthor = '';
+      var titleEl = (bestLink && bestLink !== el) ? bestLink : (el.querySelector && el.querySelector('a.topictitle'));
+      var authorScope = el;
+      if (titleEl && el.contains(titleEl)) {
+        var cellScope = titleEl.closest && titleEl.closest('td, dt, .list-inner, .postbody, .search');
+        if (cellScope && el.contains(cellScope)) {
+          authorScope = cellScope;
+        }
+      } else if (el.tagName === 'TR') {
+        var firstTd = el.querySelector('td');
+        if (firstTd) authorScope = firstTd;
+      } else if (el.tagName === 'A' && el.closest) {
+        var parentCell = el.closest('td, dt, .list-inner, .row, tr, li');
+        if (parentCell) authorScope = parentCell;
+      }
+
+      var findDomAuthor = function(scope, excludeLastTd) {
+        if (!scope || !scope.querySelectorAll) return '';
+        var lastTd = null;
+        if (excludeLastTd && scope.tagName === 'TR') {
+          var tds = scope.querySelectorAll(':scope > td');
+          if (tds.length > 1) lastTd = tds[tds.length - 1];
+        }
+        var cands = scope.querySelectorAll('.topic-poster a, .author a, a.username, a.username-coloured, a[href*="memberlist.php"][href*="viewprofile"], a[href*="memberlist.php"]');
+        for (var ci = 0; ci < cands.length; ci++) {
+          var cand = cands[ci];
+          if (cand === titleEl) continue;
+          if (cand.closest && cand.closest('.lastpost, .last-post, [class*="lastpost" i]')) continue;
+          if (lastTd && lastTd.contains(cand)) continue;
+          var txt = (cand.innerText || cand.textContent || '').trim();
+          if (txt && txt.length > 0 && txt.length < 80) return txt;
+        }
+        return '';
+      };
+
+      var findTextAuthor = function(rawStr, skipTitle) {
+        if (!rawStr) return '';
+        var s = rawStr;
+        if (skipTitle && s.trim().indexOf(skipTitle.trim()) === 0) {
+          s = s.trim().slice(skipTitle.trim().length);
+        }
+        var term = '(?=\\\\s*(?:»|\\\\bon\\\\s+(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)|\\\\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\\\\s+\\\\d{1,2}|\\\\s+(?:Today|Yesterday)\\\\b|\\\\s+\\\\d+\\\\s+(?:second|minute|hour|day|week|month|year)s?\\\\s+ago|\\\\s+Less\\\\s+than\\\\s+a\\\\s+minute|\\\\s+in\\\\s+|\\\\s{2,}|\\\\t|\\\\r|\\\\n|$))';
+        var lineRe = new RegExp('(?:^|\\\\r?\\\\n)\\\\s*by\\\\s+([^\\\\r\\\\n\\\\t]+?)' + term, 'i');
+        var inlineRe = new RegExp('\\\\bby\\\\s+([^\\\\r\\\\n\\\\t]+?)' + term, 'i');
+        var m = s.match(lineRe) || s.match(inlineRe);
+        if (m && m[1]) {
+          var c = m[1].trim();
+          if (c.length > 0 && c.length < 80) return c;
+        }
+        return '';
+      };
+
+      mobAuthor = findDomAuthor(authorScope, false);
+      if (!mobAuthor) {
+        mobAuthor = findTextAuthor(authorScope.innerText || authorScope.textContent || '', item.title);
+      }
+      if (!mobAuthor && authorScope !== el) {
+        mobAuthor = findDomAuthor(el, true);
+      }
+      if (!mobAuthor && authorScope !== el) {
+        mobAuthor = findTextAuthor(fullText, item.title);
+      }
+      if (mobAuthor) {
+        item.author = mobAuthor;
+      }
+    }
+  } catch (_) {}
 `;
 
 // ── Toolbar & Selector Injection ───────────────────────────────────────────
 
 async function injectToolbar(win, step, targetUrl, options = {}) {
   if (win.isDestroyed()) return;
-  const wizardTitle = options.wizardTitle || (options.isReconfigure ? 'UnSocial — Reconfigure Custom Feed' : 'UnSocial — Custom Feed Wizard');
+  const wizardTitle = options.wizardTitle || (options.isReconfigure ? 'UnSocial — Setup & Login' : 'UnSocial — Custom Feed Wizard');
 
   // If page is currently showing Cloudflare Turnstile or security challenge,
   // do NOT inject any toolbar or spacers — DOM mutations cause Turnstile to loop.
@@ -934,11 +1130,40 @@ async function injectToolbar(win, step, targetUrl, options = {}) {
     try {
       win.setTitle('Cloudflare Verification — Complete check to continue');
     } catch (_) {}
+    if (typeof options.onCloudflareActive === 'function') {
+      options.onCloudflareActive();
+    }
     return;
+  }
+  if (typeof options.onCloudflareCleared === 'function') {
+    options.onCloudflareCleared();
   }
   try {
     win.setTitle(wizardTitle);
   } catch (_) {}
+
+  let statusHtml = '';
+  if (step === 'reconfigure') {
+    const currentUrl = win.webContents.getURL() || targetUrl;
+    const cookies = await getSiteCookies(currentUrl);
+    const loginInfo = await detectLoginState(win.webContents);
+    const isActuallyLoggedIn = loginInfo.state === 'logged-in' || cookies.isPhpBBLoggedIn;
+    const isLockedOut = Boolean(loginInfo.lockedOut);
+    const isGuest = cookies.isGuest || loginInfo.state === 'logged-out';
+
+    if (isActuallyLoggedIn) {
+      statusHtml = '<span style="background:rgba(52,211,153,0.18);color:#34d399;border:1px solid rgba(52,211,153,0.45);padding:3px 8px;border-radius:5px;font-weight:700;font-size:11px;white-space:nowrap;flex-shrink:0;">✅ LOGGED IN</span>';
+    } else if (isLockedOut) {
+      statusHtml = '<span style="background:rgba(239,68,68,0.22);color:#fca5a5;border:1px solid rgba(239,68,68,0.55);padding:3px 8px;border-radius:5px;font-weight:700;font-size:11px;white-space:nowrap;flex-shrink:0;" title="Website reports too many login attempts. Complete login/CAPTCHA below.">⚠️ LOCKED OUT</span>';
+    } else if (isGuest) {
+      statusHtml = '<span style="background:rgba(251,191,36,0.18);color:#fbbf24;border:1px solid rgba(251,191,36,0.45);padding:3px 8px;border-radius:5px;font-weight:600;font-size:11px;white-space:nowrap;flex-shrink:0;">🔓 NOT LOGGED IN</span>';
+    } else {
+      statusHtml = `<span style="background:rgba(148,163,184,0.15);color:#cbd5e1;border:1px solid rgba(148,163,184,0.3);padding:3px 8px;border-radius:5px;font-size:11px;white-space:nowrap;flex-shrink:0;">🍪 ${cookies.nonNoise.length} cookie${cookies.nonNoise.length === 1 ? '' : 's'}</span>`;
+    }
+  }
+
+  const baseSiteUrl = options.baseSiteUrl || '';
+  const feedPageUrl = options.feedPageUrl || targetUrl || '';
 
   const js = `
     (function() {
@@ -948,22 +1173,77 @@ async function injectToolbar(win, step, targetUrl, options = {}) {
 
       var bar = document.createElement('div');
       bar.id = '__unsocial_toolbar';
-      bar.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:2147483647;background:#1a1a2e;color:#fff;padding:10px 20px;display:flex;align-items:center;gap:12px;font-family:system-ui,-apple-system,sans-serif;font-size:14px;box-shadow:0 2px 12px rgba(0,0,0,0.5);';
+      bar.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:2147483647;background:#1a1a2e;color:#fff;padding:8px 14px;display:flex;align-items:center;gap:8px;font-family:system-ui,-apple-system,sans-serif;font-size:13px;box-shadow:0 2px 12px rgba(0,0,0,0.5);border-bottom:2px solid #7c5cfc;';
 
       // Push page content down
       if (!document.getElementById('__unsocial_spacer')) {
         var spacer = document.createElement('div');
         spacer.id = '__unsocial_spacer';
-        spacer.style.cssText = 'height:52px;';
+        spacer.style.cssText = 'height:50px;';
         document.body.prepend(spacer);
       }
 
       var step = ${JSON.stringify(step)};
       var targetUrl = ${JSON.stringify(targetUrl)};
+      var baseSiteUrl = ${JSON.stringify(baseSiteUrl)};
+      var feedPageUrl = ${JSON.stringify(feedPageUrl)};
       var isReconfigure = ${JSON.stringify(Boolean(options && options.isReconfigure))};
       var existingUsesLogin = ${JSON.stringify(Boolean(options && options.existingUsesLogin))};
+      var statusHtml = ${JSON.stringify(statusHtml)};
 
-      if (step === 'login') {
+      if (step === 'reconfigure') {
+        var currentHref = location.href || targetUrl;
+        bar.innerHTML =
+          '<button id="__us_btn_back" title="Back" style="background:rgba(255,255,255,0.08);color:#ccc;border:1px solid rgba(255,255,255,0.16);padding:5px 8px;border-radius:5px;cursor:pointer;font-size:12px;">←</button>' +
+          '<button id="__us_btn_reload" title="Reload" style="background:rgba(255,255,255,0.08);color:#ccc;border:1px solid rgba(255,255,255,0.16);padding:5px 8px;border-radius:5px;cursor:pointer;font-size:12px;">↻</button>' +
+          (baseSiteUrl ? '<button id="__us_btn_base" title="Go to website homepage to sign in" style="background:rgba(99,102,241,0.2);color:#a5b4fc;border:1px solid rgba(99,102,241,0.45);padding:5px 9px;border-radius:5px;cursor:pointer;font-weight:600;font-size:11px;white-space:nowrap;flex-shrink:0;">🏠 Base</button>' : '') +
+          (feedPageUrl && feedPageUrl !== baseSiteUrl ? '<button id="__us_btn_feed" title="Go back to scraped feed page" style="background:rgba(255,255,255,0.08);color:#e2e8f0;border:1px solid rgba(255,255,255,0.18);padding:5px 9px;border-radius:5px;cursor:pointer;font-size:11px;white-space:nowrap;flex-shrink:0;">📄 Feed</button>' : '') +
+          '<input id="__us_url_input" type="text" value="' + currentHref.replace(/"/g, '&quot;') + '" style="flex:1;min-width:120px;background:#111;color:#fff;border:1px solid #444;padding:5px 10px;border-radius:5px;font-size:12px;font-family:monospace;" />' +
+          statusHtml +
+          '<button id="__us_btn_clear_cookies" title="Clear website session cookies (keeps Cloudflare) and reload base site" style="background:rgba(248,113,113,0.15);color:#fca5a5;border:1px solid rgba(248,113,113,0.35);padding:5px 9px;border-radius:5px;font-weight:600;font-size:11px;cursor:pointer;white-space:nowrap;flex-shrink:0;">🧹 Clear Cookies</button>' +
+          '<button id="__us_btn_save_login" title="Keep existing items selector, save login session & refresh feed" style="background:#10b981;color:#fff;border:none;padding:6px 11px;border-radius:5px;cursor:pointer;font-size:12px;font-weight:700;white-space:nowrap;flex-shrink:0;">✓ Save Login & Refresh</button>' +
+          '<button id="__us_btn_select" title="Re-assign which posts/items are scraped on this page" style="background:#e1306c;color:#fff;border:none;padding:6px 12px;border-radius:5px;cursor:pointer;font-size:12px;font-weight:700;white-space:nowrap;flex-shrink:0;">🎯 Select Items</button>' +
+          '<button id="__us_btn_cancel" style="background:transparent;color:#aaa;border:1px solid #444;padding:5px 10px;border-radius:5px;cursor:pointer;font-size:12px;white-space:nowrap;flex-shrink:0;">Close</button>';
+
+        bar.querySelector('#__us_btn_back').onclick = function() {
+          window.unsocial.send('go-back');
+        };
+        bar.querySelector('#__us_btn_reload').onclick = function() {
+          window.unsocial.send('reload-page');
+        };
+        var btnBase = bar.querySelector('#__us_btn_base');
+        if (btnBase) btnBase.onclick = function() {
+          window.unsocial.send('navigate-to', baseSiteUrl);
+        };
+        var btnFeed = bar.querySelector('#__us_btn_feed');
+        if (btnFeed) btnFeed.onclick = function() {
+          window.unsocial.send('navigate-to', feedPageUrl);
+        };
+        bar.querySelector('#__us_url_input').addEventListener('keydown', function(e) {
+          if (e.key === 'Enter') {
+            var url = this.value.trim();
+            if (url) window.unsocial.send('navigate-to', url);
+          }
+        });
+        bar.querySelector('#__us_btn_clear_cookies').onclick = function() {
+          this.textContent = 'Clearing…';
+          this.disabled = true;
+          window.unsocial.send('clear-cookies');
+        };
+        bar.querySelector('#__us_btn_save_login').onclick = function() {
+          this.textContent = 'Saving…';
+          this.disabled = true;
+          window.unsocial.send('confirm-login-only');
+        };
+        bar.querySelector('#__us_btn_select').onclick = function() {
+          window.unsocial.send('start-selector');
+        };
+        bar.querySelector('#__us_btn_cancel').onclick = function() {
+          window.unsocial.send('cancel');
+        };
+      }
+
+      else if (step === 'login') {
         var loggedInLabel = (isReconfigure && existingUsesLogin) ? '🔐 Keep Login / Logged In →' : '🔐 I Logged In →';
         bar.innerHTML =
           '<span style="flex:1;">🔐 <b>Step 1:</b> Log in to this website (if needed), then continue:</span>' +
@@ -1008,7 +1288,7 @@ async function injectToolbar(win, step, targetUrl, options = {}) {
         };
       }
 
-      else if (step === 'navigate-loading') {
+      else if (step === 'navigate-loading' || step === 'reconfigure-loading') {
         bar.innerHTML =
           '<span style="flex:1;">⏳ Loading page…</span>' +
           '<button id="__us_btn_cancel" style="background:transparent;color:#888;border:1px solid #444;padding:8px 14px;border-radius:6px;cursor:pointer;font-size:13px;">Cancel</button>';
@@ -1530,6 +1810,9 @@ module.exports = {
   EXTRACT_ITEM_JS,
   buildProfileData,
   deriveFeedName,
+  isMobilismUrl,
+  extractMobilismAuthorFromText,
+  formatMobilismTitle,
 };
 
 // ── Scroll Step Injection ──────────────────────────────────────────────────

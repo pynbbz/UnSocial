@@ -4,6 +4,7 @@ const path = require('path');
 const { app } = require('electron');
 const { resolveFeedBaseUrl } = require('./feed-url-base');
 const { getTwitterProfileUrl, normalizeTwitterUsername } = require('./scraper-twitter');
+const { isMobilismUrl, extractMobilismAuthorFromText, formatMobilismTitle } = require('./scraper-custom');
 
 /**
  * Generate an RSS/Atom feed XML file for a given profile.
@@ -124,11 +125,31 @@ async function generateFeed(username, profileData, store, platform) {
     .filter(Boolean);
 
   const rawPosts = Array.isArray(profileData.posts) ? profileData.posts : [];
+  const isMobilismFeed = platform === 'custom' && (
+    isMobilismUrl(profileData.fullUrl) ||
+    isMobilismUrl(profileData.siteUrl) ||
+    isMobilismUrl(profileData.biography) ||
+    isMobilismUrl(feedEntry && (feedEntry.fullUrl || feedEntry.url)) ||
+    rawPosts.some(p => isMobilismUrl(p && p.permalink))
+  );
+
+  const resolvePostTitle = (post, displayCaption) => {
+    let resolved = post.title || truncate(displayCaption || `Post by ${username}`, 120);
+    if (isMobilismFeed) {
+      const mobAuthor = (post.author && String(post.author).trim()) ||
+        extractMobilismAuthorFromText(post.caption || '', post.title || '');
+      if (mobAuthor) {
+        resolved = formatMobilismTitle(resolved, mobAuthor);
+      }
+    }
+    return resolved;
+  };
+
   const filteredPosts = rawPosts.filter(post => {
     const rawCaption = post.caption || '';
     const isAiGuess = isAccessibilityCaption(rawCaption);
     const displayCaption = isAiGuess ? '' : rawCaption;
-    const title = post.title || truncate(displayCaption || `Post by ${username}`, 120);
+    const title = resolvePostTitle(post, displayCaption);
 
     if (activeFilters.length > 0) {
       for (const phrase of activeFilters) {
@@ -173,7 +194,7 @@ async function generateFeed(username, profileData, store, platform) {
     const isAiGuess = isAccessibilityCaption(rawCaption);
     const displayCaption = isAiGuess ? '' : rawCaption;
 
-    const title = post.title || truncate(displayCaption || `Post by ${username}`, 120);
+    const title = resolvePostTitle(post, displayCaption);
     const altText = isAiGuess ? escapeHtml(rawCaption) : 'Post image';
     let postImg =
       post.imageUrl ||
@@ -185,8 +206,12 @@ async function generateFeed(username, profileData, store, platform) {
     const isVideo = Boolean(post.isVideo || postVid);
     const isAudio = Boolean(post.isAudio || postAud);
 
-    const cleanAuthor = (post.author || '').replace(/^u\//i, '');
-    const authorLine = cleanAuthor ? `Posted by u/${escapeHtml(cleanAuthor)} · ` : '';
+    const extractedAuthor = (post.author && String(post.author).trim()) ||
+      (isMobilismFeed ? extractMobilismAuthorFromText(rawCaption, post.title || '') : '');
+    const cleanAuthor = extractedAuthor.replace(/^u\//i, '');
+    const authorLine = cleanAuthor
+      ? (platform === 'reddit' ? `Posted by u/${escapeHtml(cleanAuthor)} · ` : `Posted by ${escapeHtml(cleanAuthor)} · `)
+      : '';
     const likesCount = (post.score !== undefined ? post.score : post.likes) ?? 0;
     const commentsCount = (post.commentCount !== undefined ? post.commentCount : post.comments) ?? 0;
     const formattedLikes = Number(likesCount).toLocaleString();
@@ -275,8 +300,12 @@ async function generateFeed(username, profileData, store, platform) {
       image: postImg || undefined,
       author: [
         {
-          name: cleanAuthor ? `u/${cleanAuthor}` : (profileData.fullName || username),
-          link: cleanAuthor ? `https://www.reddit.com/user/${cleanAuthor}` : (siteUrl || selfUrl),
+          name: cleanAuthor
+            ? (platform === 'reddit' ? `u/${cleanAuthor}` : cleanAuthor)
+            : (profileData.fullName || username),
+          link: (cleanAuthor && platform === 'reddit')
+            ? `https://www.reddit.com/user/${cleanAuthor}`
+            : (siteUrl || selfUrl),
         },
       ],
     });

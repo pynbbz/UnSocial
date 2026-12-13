@@ -2443,6 +2443,39 @@ async function handleReconfigureCustomFeed(existingUsername, existingPlatform = 
       existingScrollCount: existing.scrollCount || 0,
       existingScrollSelector: existing.scrollSelector || null,
     });
+
+    if (result && result.loginOnly) {
+      try {
+        await session.defaultSession.cookies.flushStore();
+      } catch (_) {}
+      const targetDomain = getDomainPartsFromUrl(startUrl).baseDomain;
+      const { nonNoise, authLike } = await getSiteCookies(startUrl);
+      const authCookieNames = (authLike.length > 0 ? authLike : nonNoise).map((c) => c.name);
+      markCustomDomainLoggedIn(targetDomain, existingUsername, authCookieNames);
+
+      let refreshed = false;
+      let refreshError = null;
+      try {
+        await refreshFeedCore(existingUsername, 'custom');
+        refreshed = true;
+      } catch (err) {
+        refreshError = err.message;
+      }
+
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('feeds-updated');
+      }
+
+      return {
+        loginOnly: true,
+        usesLogin: true,
+        loggedIn: !refreshError,
+        refreshed,
+        refreshError,
+        cookieCount: nonNoise.length,
+      };
+    }
+
     return await updateCustomFeedCore(
       existingUsername,
       { ...result, pageUrl: result.pageUrl || startUrl },

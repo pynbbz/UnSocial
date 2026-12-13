@@ -997,20 +997,14 @@ body {
 
 .feed-card {
   display: flex;
-  flex-direction: row;
-  padding: 14px 16px;
+  flex-direction: column;
+  position: relative;
+  padding: 11px 12px 10px;
   background: var(--bg-card);
   border: 1px solid var(--border);
   border-radius: var(--radius);
   transition: border-color 0.15s;
-  gap: 8px;
-}
-
-.feed-card-content {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
+  gap: 7px;
 }
 
 .feed-card:hover {
@@ -1030,19 +1024,19 @@ body {
 .feed-card-header {
   display: flex;
   align-items: flex-start;
-  gap: 10px;
-  margin-bottom: 8px;
+  gap: 9px;
+  min-width: 0;
 }
 
 .feed-avatar {
-  width: 42px;
-  height: 42px;
-  border-radius: 50%;
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
   background: var(--border);
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 18px;
+  font-size: 15px;
   flex-shrink: 0;
   overflow: hidden;
   color: var(--text-secondary);
@@ -1052,26 +1046,53 @@ body {
   width: 100%;
   height: 100%;
   object-fit: cover;
+  display: block;
 }
 
 .feed-info {
   flex: 1;
   min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.feed-delete-btn {
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0;
+  margin: -2px -2px 0 auto;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  flex-shrink: 0;
+  position: relative;
+}
+
+.feed-delete-btn:hover {
+  background: rgba(248, 113, 113, 0.15);
+  border-color: rgba(248, 113, 113, 0.4);
+  color: var(--error);
 }
 
 .feed-card-body {
   flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
 }
 
 .feed-name {
   font-weight: 600;
-  font-size: 14px;
+  font-size: 13.5px;
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
   min-width: 0;
-  line-height: 1.4;
+  line-height: 1.3;
 }
 
 .feed-alias-text {
@@ -1083,38 +1104,42 @@ body {
 }
 
 .feed-badges {
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
+  gap: 5px;
   flex-wrap: wrap;
 }
 
 .feed-meta {
-  font-size: 12px;
+  font-size: 11.5px;
   color: var(--text-secondary);
   display: flex;
-  gap: 12px;
-  margin-top: 2px;
+  align-items: center;
+  gap: 6px;
+  line-height: 1.35;
+  flex-wrap: wrap;
 }
 
-.feed-username-link {
-  color: var(--text-secondary);
-  text-decoration: none;
-  cursor: pointer;
+.feed-meta-dot {
+  color: var(--text-muted);
 }
 
-.feed-username-link:hover {
-  color: var(--accent);
-  text-decoration: underline;
+.feed-meta-latest {
+  font-weight: 600;
+  color: #c4c4c4;
 }
 
 .feed-url {
-  font-size: 11px;
+  display: block;
+  font-size: 10.5px;
+  line-height: 1.35;
   color: var(--text-muted);
   cursor: pointer;
   text-decoration: none;
   font-family: 'Consolas', 'Courier New', monospace;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .feed-url:hover {
@@ -1122,31 +1147,37 @@ body {
 }
 
 .feed-urls {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
   margin-top: 3px;
+  padding: 4px 7px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.05);
+  border-radius: 5px;
+  min-width: 0;
 }
 
 .feed-url-public {
   color: var(--success) !important;
-  word-break: break-all;
 }
 
 .feed-actions {
-  display: grid;
-  grid-template-columns: repeat(2, 30px);
-  align-content: start;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
   gap: 6px;
-  flex-shrink: 0;
+  width: 100%;
+  margin-top: auto;
+  padding-top: 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
 }
 
 .feed-action-btn {
-  width: 30px;
-  height: 30px;
-  min-height: 30px;
+  flex: 1;
+  width: auto;
+  height: 29px;
+  min-height: 29px;
   padding: 0;
-  border-radius: 7px;
+  border-radius: 6px;
+  position: relative;
 }
 
 .feed-actions .btn-reconfigure:hover {
@@ -1161,10 +1192,72 @@ body {
   color: var(--accent);
 }
 
-.feed-actions .btn-remove:hover {
-  background: rgba(248, 113, 113, 0.15);
-  border-color: var(--error);
-  color: var(--error);
+/* Instant button name tooltips on hover */
+.feed-action-btn[data-tooltip]::after,
+.feed-delete-btn[data-tooltip]::after {
+  content: attr(data-tooltip);
+  position: absolute;
+  background: #0b0b0e;
+  color: #f3f4f6;
+  border: 1px solid #383842;
+  border-radius: 5px;
+  padding: 3px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 0.12s ease, transform 0.12s ease;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45);
+  z-index: 40;
+}
+
+.feed-action-btn[data-tooltip]::after {
+  bottom: calc(100% + 6px);
+  left: 50%;
+  transform: translateX(-50%) translateY(3px);
+}
+
+.feed-action-btn[data-tooltip]:first-child::after {
+  left: 0;
+  transform: translateY(3px);
+}
+
+.feed-action-btn[data-tooltip]:last-child::after {
+  left: auto;
+  right: 0;
+  transform: translateY(3px);
+}
+
+.feed-action-btn[data-tooltip]:hover::after,
+.feed-action-btn[data-tooltip]:focus-visible::after {
+  opacity: 1;
+  visibility: visible;
+  transform: translateX(-50%) translateY(0);
+}
+
+.feed-action-btn[data-tooltip]:first-child:hover::after,
+.feed-action-btn[data-tooltip]:first-child:focus-visible::after,
+.feed-action-btn[data-tooltip]:last-child:hover::after,
+.feed-action-btn[data-tooltip]:last-child:focus-visible::after {
+  opacity: 1;
+  visibility: visible;
+  transform: translateY(0);
+}
+
+.feed-delete-btn[data-tooltip]::after {
+  top: 50%;
+  right: calc(100% + 6px);
+  transform: translateY(-50%) translateX(3px);
+}
+
+.feed-delete-btn[data-tooltip]:hover::after,
+.feed-delete-btn[data-tooltip]:focus-visible::after {
+  opacity: 1;
+  visibility: visible;
+  transform: translateY(-50%) translateX(0);
 }
 
 
@@ -2093,27 +2186,29 @@ body {
   border: 1px solid rgba(148, 163, 184, 0.28) !important;
 }
 
-.feed-actions .btn-relogin.is-logged-in {
+.feed-actions .btn-reconfigure.is-logged-in {
   border-color: rgba(52, 211, 153, 0.45);
   color: #34d399;
   background: rgba(52, 211, 153, 0.08);
 }
 
-.feed-actions .btn-relogin.is-logged-in:hover {
+.feed-actions .btn-reconfigure.is-logged-in:hover {
   background: rgba(52, 211, 153, 0.18);
   border-color: #34d399;
+  color: #34d399;
 }
 
-.feed-actions .btn-relogin.needs-relogin {
+.feed-actions .btn-reconfigure.needs-relogin {
   border-color: rgba(248, 113, 113, 0.65);
   color: #fca5a5;
   background: rgba(248, 113, 113, 0.18);
   animation: pulseRelogin 2s infinite;
 }
 
-.feed-actions .btn-relogin.needs-relogin:hover {
+.feed-actions .btn-reconfigure.needs-relogin:hover {
   background: rgba(248, 113, 113, 0.28);
   border-color: #f87171;
+  color: #fecaca;
 }
 
 @keyframes pulseRelogin {
@@ -2226,6 +2321,10 @@ body {
 
 .feed-card-header.is-editing {
   align-items: flex-start;
+}
+
+.feed-card-header.is-editing .feed-avatar {
+  display: none;
 }
 
 .feed-edit-container {

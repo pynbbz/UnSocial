@@ -1288,7 +1288,6 @@ function buildFeedCard(feed) {
     card.dataset.username = feed.username;
     const platform = feed.platform || 'instagram';
     card.dataset.platform = platform;
-    const showLoginBtn = platform === 'custom';
 
     // Detect stale (>6h), errored feeds, or logged-out platform
     const {
@@ -1335,98 +1334,104 @@ function buildFeedCard(feed) {
     const tokenSuffix = tokenQueryString('?');
     const publicUrl = `https://${tunnelDomain}/feed/${feedKey}${tokenSuffix}`;
     const timeAgo = formatTimeAgo(feed.lastChecked);
-    const userPrefix = (platform === 'reddit' || platform === 'custom' || platform === 'txt' || platform === 'calendar' || isPrivateTgFeed) ? '' : '@';
 
     const customLoginBadgeHtml = platform === 'custom'
       ? customNeedsRelogin
-        ? `<span class="feed-tag-badge feed-custom-login-badge is-error" title="${escapeHtml(feed.lastError ? `${feed.lastError} — Click to re-login & refresh (Right-click for options)` : 'Login session expired or failed — Click to re-login & refresh (Right-click for options)')}">⚠️ Re-login Needed</span>`
+        ? `<span class="feed-tag-badge feed-custom-login-badge is-error" title="${escapeHtml(feed.lastError ? `${feed.lastError} — Click to open setup & login (Right-click for options)` : 'Login session expired or failed — Click to open setup & login (Right-click for options)')}">⚠️ Re-login</span>`
         : feed.usesLogin
           ? feed.loggedIn === true
-            ? `<span class="feed-tag-badge feed-custom-login-badge is-logged-in" title="Using verified login credentials${Array.isArray(feed.authCookieNames) && feed.authCookieNames.length ? ` (${feed.authCookieNames.length} cookie${feed.authCookieNames.length === 1 ? '' : 's'})` : ''}. Click to re-login, right-click to clear cookies or toggle.">🔐 Logged In</span>`
-            : `<span class="feed-tag-badge feed-custom-login-badge is-unverified" title="Uses login credentials (session unverified). Click to sign in or verify.">🔐 Login Active</span>`
-          : `<span class="feed-tag-badge feed-custom-login-badge is-public" title="No login credentials tracked. Click to log in to this website, or right-click to mark as using login.">🔓 No Login</span>`
+            ? `<span class="feed-tag-badge feed-custom-login-badge is-logged-in" title="Using verified login credentials${Array.isArray(feed.authCookieNames) && feed.authCookieNames.length ? ` (${feed.authCookieNames.length} cookie${feed.authCookieNames.length === 1 ? '' : 's'})` : ''}. Click to open setup & login, right-click for options.">🔐 Logged In</span>`
+            : `<span class="feed-tag-badge feed-custom-login-badge is-unverified" title="Uses login credentials (session unverified). Click to open setup & login.">🔐 Login Active</span>`
+          : `<span class="feed-tag-badge feed-custom-login-badge is-public" title="No login credentials tracked. Click to open setup & login, or right-click for options.">🔓 No Login</span>`
       : '';
-    const reloginBtnClass = customNeedsRelogin
-      ? ' needs-relogin'
-      : (platform === 'custom' && feed.usesLogin && feed.loggedIn === true ? ' is-logged-in' : '');
-    const reloginBtnTitle = customNeedsRelogin
-      ? 'Session expired or scrape failed — Click to Re-login & Refresh (Right-click to clear cookies)'
-      : (feed.usesLogin
-          ? (feed.loggedIn === true
-              ? 'Logged in to custom website — Click to Re-login / Manage Session (Right-click to clear cookies)'
-              : 'Uses login credentials — Click to sign in or verify session (Right-click to clear cookies)')
-          : 'Log in to Custom Website (if this site requires an account)');
+    const badgesHtml = [
+      isPrivateTgFeed ? '<span class="feed-tag-badge" title="Private Telegram channel (uses authenticated Telegram session)">🔒 Private</span>' : '',
+      customLoginBadgeHtml,
+      (platform === 'reddit' && feed.directExternalLink) ? '<span class="feed-tag-badge" title="Direct Media Link active (primary RSS link opens external video directly)">▶ Direct Video</span>' : '',
+      (Array.isArray(feed.filterKeywords) && feed.filterKeywords.length > 0) ? `<span class="feed-tag-badge feed-filter-badge" title="Filtered titles containing: ${escapeHtml(feed.filterKeywords.join(', '))}">🚫 ${feed.filterKeywords.length} filter${feed.filterKeywords.length > 1 ? 's' : ''}</span>` : '',
+    ].filter(Boolean).join('');
+
+    const setupStateClass = platform === 'custom'
+      ? (customNeedsRelogin
+          ? ' needs-relogin'
+          : (feed.usesLogin && feed.loggedIn === true ? ' is-logged-in' : ''))
+      : '';
+    const setupTooltip = platform === 'custom'
+      ? (customNeedsRelogin ? 'Re-login & Setup' : 'Setup & Login')
+      : 'Edit Setup';
+    const setupAriaLabel = platform === 'custom'
+      ? 'Open site to log in or redo scraping setup'
+      : 'Edit feed setup';
 
     card.innerHTML = `
-      <div class="feed-card-content">
-        <div class="feed-card-header">
-          <div class="feed-avatar">
-            <img src="${platformLogo}" alt="${platformLabel}" data-fallback="${platform === 'custom' ? customFallbackLogo : ''}" style="width:36px;height:36px;border-radius:8px;" onerror="if(this.dataset.fallback && this.src !== this.dataset.fallback){this.src=this.dataset.fallback;return;}this.style.display='none';this.nextElementSibling.style.display=''">
-            <span style="display:none">${feed.alias?.charAt(0)?.toUpperCase() || '@'}</span>
+      <div class="feed-card-header">
+        <div class="feed-avatar">
+          <img src="${platformLogo}" alt="${platformLabel}" data-fallback="${platform === 'custom' ? customFallbackLogo : ''}" onerror="if(this.dataset.fallback && this.src !== this.dataset.fallback){this.src=this.dataset.fallback;return;}this.style.display='none';this.nextElementSibling.style.display=''">
+          <span style="display:none">${feed.alias?.charAt(0)?.toUpperCase() || '@'}</span>
+        </div>
+        <div class="feed-info">
+          <div class="feed-name">
+            <span class="feed-alias-text" title="${escapeHtml(feed.alias || feed.username)}">${escapeHtml(feed.alias || feed.username)}</span>
           </div>
-          <div class="feed-info">
-            <div class="feed-name">
-              <span class="feed-alias-text" title="${escapeHtml(feed.alias || feed.username)}">${escapeHtml(feed.alias || feed.username)}</span>
-              <span class="feed-badges">
-                ${isPrivateTgFeed ? '<span class="feed-tag-badge" title="Private Telegram channel (uses authenticated Telegram session)">🔒 Private</span>' : ''}
-                ${customLoginBadgeHtml}
-                ${(platform === 'reddit' && feed.directExternalLink) ? '<span class="feed-tag-badge" title="Direct Media Link active (primary RSS link opens external video directly)">▶ Direct Video</span>' : ''}
-                ${(Array.isArray(feed.filterKeywords) && feed.filterKeywords.length > 0) ? `<span class="feed-tag-badge feed-filter-badge" title="Filtered titles containing: ${escapeHtml(feed.filterKeywords.join(', '))}">🚫 ${feed.filterKeywords.length} filter${feed.filterKeywords.length > 1 ? 's' : ''}</span>` : ''}
-              </span>
-            </div>
-            <div class="feed-meta">
-              <a class="feed-username-link" href="#" data-url="${escapeHtml(feed.url)}" title="Open in browser">${userPrefix}${escapeHtml(feed.username)}</a>
-            </div>
+          ${badgesHtml ? `<div class="feed-badges">${badgesHtml}</div>` : ''}
+        </div>
+        <button class="btn feed-delete-btn btn-remove" data-tooltip="Delete" aria-label="Delete feed">
+          <span class="btn-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="18" y1="6" x2="6" y2="18"/>
+              <line x1="6" y1="6" x2="18" y2="18"/>
+            </svg>
+          </span>
+        </button>
+      </div>
+      <div class="feed-card-body">
+        <div class="feed-meta feed-meta-stats">
+          <span>${feed.postCount || 0} ${platform === 'calendar' ? 'events' : 'posts'}</span>
+          <span class="feed-meta-dot" aria-hidden="true">·</span>
+          <span>Updated ${timeAgo}</span>
+        </div>
+        <div class="feed-meta feed-meta-latest">
+          <span>Latest post ${formatTimeAgo(feed.latestPostDate)}</span>
+        </div>
+        ${(platform === 'custom' && (customNeedsRelogin || customHasError)) ? `
+        <div class="feed-custom-error-banner">
+          <span class="feed-custom-error-text" title="${escapeHtml(feed.lastError || 'Login session expired or selector matched 0 items')}">
+            ${escapeHtml(feed.lastError || 'Session expired — re-login needed to refresh feed')}
+          </span>
+          <div class="feed-custom-error-actions">
+            <button type="button" class="btn-inline-relogin">🔑 Fix / Log In</button>
+            <button type="button" class="btn-inline-confirm-login" title="Manually confirm you are logged in and refresh this feed">✓ Confirm Logged In</button>
           </div>
         </div>
-        <div class="feed-card-body">
-          <div class="feed-meta">
-            <span>${feed.postCount || 0} ${platform === 'calendar' ? 'events' : 'posts'}</span>
-            <span>Updated ${timeAgo}</span>
-          </div>
-          <div class="feed-meta">
-            <span style="font-weight:bold">Latest post ${formatTimeAgo(feed.latestPostDate)}</span>
-          </div>
-          ${(platform === 'custom' && (customNeedsRelogin || customHasError)) ? `
-          <div class="feed-custom-error-banner">
-            <span class="feed-custom-error-text" title="${escapeHtml(feed.lastError || 'Login session expired or selector matched 0 items')}">
-              ${escapeHtml(feed.lastError || 'Session expired — re-login needed to refresh feed')}
-            </span>
-            <div class="feed-custom-error-actions">
-              <button type="button" class="btn-inline-relogin">🔑 Log In</button>
-              <button type="button" class="btn-inline-confirm-login" title="Manually confirm you are logged in and refresh this feed">✓ Confirm Logged In</button>
-            </div>
-          </div>
-          ` : ''}
-          <div class="feed-urls">
-            <a class="feed-url feed-url-public" title="Click to copy public URL">${publicUrl}</a>
-          </div>
+        ` : ''}
+        <div class="feed-urls">
+          <a class="feed-url feed-url-public" title="Click to copy RSS URL">${publicUrl}</a>
         </div>
       </div>
       <div class="feed-actions">
-        <button class="btn btn-outline btn-icon-action feed-action-btn btn-rename" title="Rename & filters" aria-label="Rename feed">
+        <button class="btn btn-outline btn-icon-action feed-action-btn btn-rename" data-tooltip="Rename & Filters" aria-label="Rename and filter feed">
           <span class="btn-icon" aria-hidden="true">
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <path d="M12 20h9"/>
               <path d="M16.5 3.5a2.1 2.1 0 1 1 3 3L7 19l-4 1 1-4 12.5-12.5z"/>
             </svg>
           </span>
         </button>
-        <button class="btn btn-outline btn-icon-action feed-action-btn btn-reconfigure" title="${platform === 'custom' ? 'Re-do setup (change URL, items, or scrolling)' : 'Re-do setup (edit URL / feed settings)'}" aria-label="Re-do feed setup">
+        <button class="btn btn-outline btn-icon-action feed-action-btn btn-reconfigure${setupStateClass}" data-tooltip="${setupTooltip}" aria-label="${setupAriaLabel}">
           <span class="btn-icon" aria-hidden="true">
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/>
             </svg>
           </span>
           <span class="btn-spinner" aria-hidden="true">
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
               <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
             </svg>
           </span>
         </button>
-        <button class="btn btn-outline btn-icon-action feed-action-btn btn-refresh" title="Refresh" aria-label="Refresh feed">
+        <button class="btn btn-outline btn-icon-action feed-action-btn btn-refresh" data-tooltip="Refresh" aria-label="Refresh feed">
           <span class="btn-icon" aria-hidden="true">
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <path d="M21 2v6h-6"/>
               <path d="M3 12a9 9 0 0 1 15-6.7L21 8"/>
               <path d="M3 22v-6h6"/>
@@ -1434,14 +1439,14 @@ function buildFeedCard(feed) {
             </svg>
           </span>
           <span class="btn-spinner" aria-hidden="true">
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
               <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
             </svg>
           </span>
         </button>
-        <button class="btn btn-outline btn-icon-action feed-action-btn btn-boost${feed.boosted ? ' is-active' : ''}" title="${feed.boosted ? 'Boosted — updates more often' : 'Boost — update more often'}" aria-label="${feed.boosted ? 'Disable boost' : 'Boost feed'}" aria-pressed="${feed.boosted ? 'true' : 'false'}">
+        <button class="btn btn-outline btn-icon-action feed-action-btn btn-boost${feed.boosted ? ' is-active' : ''}" data-tooltip="${feed.boosted ? 'Boosted' : 'Boost'}" aria-label="${feed.boosted ? 'Disable boost' : 'Boost feed'}" aria-pressed="${feed.boosted ? 'true' : 'false'}">
           <span class="btn-icon" aria-hidden="true">
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09z"/>
               <path d="m12 15-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z"/>
               <path d="M9 12H4s.55-3.03 2-4c1.62-1.08 5 0 5 0"/>
@@ -1449,38 +1454,8 @@ function buildFeedCard(feed) {
             </svg>
           </span>
         </button>
-        ${showLoginBtn ? `
-        <button class="btn btn-outline btn-icon-action feed-action-btn btn-relogin${reloginBtnClass}" title="${reloginBtnTitle}" aria-label="${reloginBtnTitle}">
-          <span class="btn-icon" aria-hidden="true">
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/>
-              <polyline points="10 17 15 12 10 7"/>
-              <line x1="15" y1="12" x2="3" y2="12"/>
-            </svg>
-          </span>
-          <span class="btn-spinner" aria-hidden="true">
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
-              <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
-            </svg>
-          </span>
-        </button>
-        ` : ''}
-        <button class="btn btn-outline btn-icon-action feed-action-btn btn-remove" title="Remove" aria-label="Remove feed">
-          <span class="btn-icon" aria-hidden="true">
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <line x1="18" y1="6" x2="6" y2="18"/>
-              <line x1="6" y1="6" x2="18" y2="18"/>
-            </svg>
-          </span>
-        </button>
       </div>
     `;
-
-    // Open source URL in user's browser on username click
-    card.querySelector('.feed-username-link').addEventListener('click', (e) => {
-      e.preventDefault();
-      window.api.openExternal(feed.url);
-    });
 
     // Copy URL on click
     card.querySelector('.feed-url-public').addEventListener('click', (e) => {
@@ -1634,25 +1609,47 @@ function buildFeedCard(feed) {
       filterInput.addEventListener('keydown', handleKey);
     });
 
+    const handleCustomSetupAndLogin = async (triggerBtn = null) => {
+      const setupBtn = triggerBtn || card.querySelector('.btn-reconfigure');
+      const inlineReloginBtn = card.querySelector('.btn-inline-relogin');
+      if (setupBtn) setBtnLoading(setupBtn, true);
+      if (inlineReloginBtn) {
+        inlineReloginBtn.disabled = true;
+        inlineReloginBtn.textContent = 'Opening…';
+      }
+      try {
+        const res = await window.api.reconfigureCustomFeed(feed.username);
+        if (res?.loginOnly) {
+          if (res.refreshError) {
+            toast(`Login saved, but refresh failed: ${res.refreshError}`, 'error');
+          } else {
+            toast(`Login saved & refreshed "${feed.alias || feed.username}"!`, 'success');
+          }
+        } else {
+          toast(`Feed setup updated for "${feed.alias || feed.username}"!`, 'success');
+        }
+        await renderFeeds();
+      } catch (err) {
+        const msg = err?.message || String(err || '');
+        if (msg.includes('cancelled') || msg.includes('closed')) {
+          toast('Setup closed', 'info');
+        } else {
+          toast(msg || 'Failed to update feed setup', 'error');
+        }
+      } finally {
+        if (setupBtn) setBtnLoading(setupBtn, false);
+        if (inlineReloginBtn) {
+          inlineReloginBtn.disabled = false;
+          inlineReloginBtn.textContent = '🔑 Fix / Log In';
+        }
+        window.focus();
+      }
+    };
+
     card.querySelector('.btn-reconfigure').addEventListener('click', async (e) => {
       const btn = e.currentTarget;
       if (platform === 'custom') {
-        setBtnLoading(btn, true);
-        try {
-          await window.api.reconfigureCustomFeed(feed.username);
-          toast(`Feed setup updated for "${feed.alias || feed.username}"!`, 'success');
-          await renderFeeds();
-        } catch (err) {
-          const msg = err?.message || String(err || '');
-          if (msg.includes('cancelled') || msg.includes('closed')) {
-            toast('Setup cancelled', 'info');
-          } else {
-            toast(msg || 'Failed to reconfigure feed', 'error');
-          }
-        } finally {
-          setBtnLoading(btn, false);
-          window.focus();
-        }
+        await handleCustomSetupAndLogin(btn);
       } else if (platform === 'reddit') {
         openRedditModal(feed.fullUrl || feed.url, feed);
       } else if (platform === 'telegram') {
@@ -1700,7 +1697,7 @@ function buildFeedCard(feed) {
     });
 
     if (platform === 'custom') {
-      const reloginBtn = card.querySelector('.btn-relogin');
+      const setupBtn = card.querySelector('.btn-reconfigure');
       const loginBadge = card.querySelector('.feed-custom-login-badge');
       const inlineReloginBtn = card.querySelector('.btn-inline-relogin');
       const inlineConfirmBtn = card.querySelector('.btn-inline-confirm-login');
@@ -1710,7 +1707,7 @@ function buildFeedCard(feed) {
           inlineConfirmBtn.disabled = true;
           inlineConfirmBtn.textContent = 'Verifying & refreshing…';
         }
-        if (reloginBtn) setBtnLoading(reloginBtn, true);
+        if (setupBtn) setBtnLoading(setupBtn, true);
         toast(`Confirming login & refreshing @${feed.username}…`, 'info');
         try {
           const res = await window.api.confirmCustomLogin(feed.username);
@@ -1726,39 +1723,7 @@ function buildFeedCard(feed) {
             inlineConfirmBtn.disabled = false;
             inlineConfirmBtn.textContent = '✓ Confirm Logged In';
           }
-          if (reloginBtn) setBtnLoading(reloginBtn, false);
-          await renderFeeds();
-          window.focus();
-        }
-      };
-
-      const handleCustomRelogin = async () => {
-        const url = feed.fullUrl || feed.url;
-        if (reloginBtn) setBtnLoading(reloginBtn, true);
-        if (inlineReloginBtn) {
-          inlineReloginBtn.disabled = true;
-          inlineReloginBtn.textContent = 'Opening login window…';
-        }
-        toast('Opening custom site login window…', 'info');
-        try {
-          const result = await window.api.openCustomLogin(url, feed.username);
-          if (result?.refreshError) {
-            toast(`Login saved, but refresh failed: ${result.refreshError}`, 'error');
-          } else if (result?.refreshed) {
-            toast(`Re-logged in & refreshed @${feed.username}!`, 'success');
-          } else if (result?.loggedIn) {
-            toast(`Login session verified for @${feed.username}`, 'success');
-          } else {
-            toast('Login window closed', 'info');
-          }
-        } catch (err) {
-          toast(`Failed to log in @${feed.username}: ${err.message || err}`, 'error');
-        } finally {
-          if (reloginBtn) setBtnLoading(reloginBtn, false);
-          if (inlineReloginBtn) {
-            inlineReloginBtn.disabled = false;
-            inlineReloginBtn.textContent = '🔑 Log In';
-          }
+          if (setupBtn) setBtnLoading(setupBtn, false);
           await renderFeeds();
           window.focus();
         }
@@ -1778,13 +1743,13 @@ function buildFeedCard(feed) {
           return;
         }
 
-        const openLogin = confirm(
-          `Open site login window for "${feedLabel}"?\n\n` +
-          `• Click OK to open website base domain to sign in.\n` +
+        const openSetup = confirm(
+          `Open setup & login window for "${feedLabel}"?\n\n` +
+          `• Click OK to open the website to sign in or redo item selection.\n` +
           `• Click Cancel for cookie and public/private options.`
         );
-        if (openLogin) {
-          handleCustomRelogin();
+        if (openSetup) {
+          handleCustomSetupAndLogin(setupBtn);
           return;
         }
 
@@ -1812,16 +1777,15 @@ function buildFeedCard(feed) {
         }
       };
 
-      if (reloginBtn) {
-        reloginBtn.addEventListener('click', handleCustomRelogin);
-        reloginBtn.addEventListener('contextmenu', handleCustomLoginContextMenu);
+      if (setupBtn) {
+        setupBtn.addEventListener('contextmenu', handleCustomLoginContextMenu);
       }
       if (loginBadge) {
-        loginBadge.addEventListener('click', handleCustomRelogin);
+        loginBadge.addEventListener('click', () => handleCustomSetupAndLogin(setupBtn));
         loginBadge.addEventListener('contextmenu', handleCustomLoginContextMenu);
       }
       if (inlineReloginBtn) {
-        inlineReloginBtn.addEventListener('click', handleCustomRelogin);
+        inlineReloginBtn.addEventListener('click', () => handleCustomSetupAndLogin(setupBtn));
       }
       if (inlineConfirmBtn) {
         inlineConfirmBtn.addEventListener('click', handleConfirmLogin);
