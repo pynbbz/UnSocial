@@ -4,7 +4,7 @@
   'use strict';
 
   // State
-  let authToken = localStorage.getItem('unsocial_remote_token') || '';
+  let authToken = localStorage.getItem('unsocial_remote_token') || sessionStorage.getItem('unsocial_remote_token') || '';
   let activeWizardId = null;
   let activeWizardData = null;
   let cachedFeeds = [];
@@ -21,9 +21,18 @@
   const formLogin = document.getElementById('form-login');
   const loginUser = document.getElementById('login-username');
   const loginPass = document.getElementById('login-password');
+  const loginRemember = document.getElementById('login-remember');
   const loginError = document.getElementById('login-error');
   const btnTogglePass = document.getElementById('btn-toggle-password');
   const btnLogout = document.getElementById('btn-logout');
+
+  if (loginRemember) {
+    const savedPref = localStorage.getItem('unsocial_remember_pref');
+    loginRemember.checked = savedPref === null ? true : savedPref === 'true';
+    loginRemember.addEventListener('change', () => {
+      localStorage.setItem('unsocial_remember_pref', String(loginRemember.checked));
+    });
+  }
 
   const navTabs = document.querySelectorAll('.tab-button');
   const tabPanes = document.querySelectorAll('.tab-pane');
@@ -102,14 +111,17 @@
 
     try {
       const res = await fetch(resolveEndpoint(endpoint), {
+        credentials: 'same-origin',
         ...options,
         headers,
       });
 
       if (res.status === 401) {
         // Auth expired or invalid
-        showLogin();
-        throw new Error('Unauthorized');
+        showLogin(true);
+        const err = new Error('Unauthorized');
+        err.status = 401;
+        throw err;
       }
 
       const data = await res.json();
@@ -135,9 +147,16 @@
   }
 
   // ── View Transitions ──────────────────────────────────────────────────────
-  function showLogin() {
+  function clearStoredTokens() {
     authToken = '';
     localStorage.removeItem('unsocial_remote_token');
+    sessionStorage.removeItem('unsocial_remote_token');
+  }
+
+  function showLogin(clearTokens = false) {
+    if (clearTokens) {
+      clearStoredTokens();
+    }
     viewLogin.style.display = 'flex';
     viewMain.style.display = 'none';
   }
@@ -163,6 +182,7 @@
 
     const username = loginUser.value.trim();
     const password = loginPass.value;
+    const rememberMe = loginRemember ? Boolean(loginRemember.checked) : true;
 
     const btnSubmit = document.getElementById('btn-login-submit');
     const btnText = btnSubmit.querySelector('.btn-text');
@@ -175,8 +195,9 @@
     try {
       const res = await fetch(resolveEndpoint('/api/login'), {
         method: 'POST',
+        credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username, password }),
+        body: JSON.stringify({ username, password, rememberMe }),
       });
 
       const data = await res.json();
@@ -185,7 +206,14 @@
       }
 
       authToken = data.token;
-      localStorage.setItem('unsocial_remote_token', authToken);
+      localStorage.setItem('unsocial_remember_pref', String(rememberMe));
+      if (rememberMe) {
+        localStorage.setItem('unsocial_remote_token', authToken);
+        sessionStorage.removeItem('unsocial_remote_token');
+      } else {
+        sessionStorage.setItem('unsocial_remote_token', authToken);
+        localStorage.removeItem('unsocial_remote_token');
+      }
       showMain();
       showToast('Signed in successfully');
     } catch (err) {
@@ -202,7 +230,7 @@
     try {
       await api('/api/logout', { method: 'POST' });
     } catch (_) {}
-    showLogin();
+    showLogin(true);
     showToast('Signed out');
   });
 
@@ -211,12 +239,23 @@
     try {
       const data = await api('/api/session');
       if (data && data.authenticated) {
+        if (data.token && data.rememberMe) {
+          authToken = data.token;
+          localStorage.setItem('unsocial_remote_token', authToken);
+        }
         showMain();
       } else {
-        showLogin();
+        showLogin(true);
       }
-    } catch (_) {
-      showLogin();
+    } catch (err) {
+      if (err && err.status === 401) {
+        showLogin(true);
+      } else {
+        // Network error — keep saved token intact and inform the user
+        showLogin(false);
+        loginError.textContent = 'Could not reach UnSocial server. Refresh to retry.';
+        loginError.style.display = 'block';
+      }
     }
   }
 

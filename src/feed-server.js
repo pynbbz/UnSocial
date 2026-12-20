@@ -13,32 +13,61 @@ const {
 } = require('./remote-custom-wizard');
 
 let server = null;
-const sessionSecret = crypto.randomBytes(32).toString('hex');
 
-function createSessionToken(username) {
+function getOrCreateSessionSecret(store) {
+  let secret = store.get('remoteSessionSecret');
+  if (!secret || typeof secret !== 'string' || secret.length < 32) {
+    secret = crypto.randomBytes(32).toString('hex');
+    store.set('remoteSessionSecret', secret);
+  }
+  return secret;
+}
+
+function getCredentialVersion(store, secret) {
+  const user = store.get('remoteUsername') || 'admin';
+  const pass = store.get('remotePassword') || '';
+  return crypto
+    .createHmac('sha256', secret)
+    .update(`${user}:${pass}`)
+    .digest('base64url')
+    .slice(0, 16);
+}
+
+function createSessionToken(store, secret, username, rememberMe = false) {
+  const ttlMs = rememberMe ? 365 * 86400 * 1000 : 12 * 3600 * 1000;
   const payload = Buffer.from(
-    JSON.stringify({ u: username, exp: Date.now() + 30 * 86400 * 1000 })
+    JSON.stringify({
+      u: username,
+      rem: Boolean(rememberMe),
+      pv: getCredentialVersion(store, secret),
+      exp: Date.now() + ttlMs,
+    })
   ).toString('base64url');
   const hmac = crypto
-    .createHmac('sha256', sessionSecret)
+    .createHmac('sha256', secret)
     .update(payload)
     .digest('base64url');
   return `${payload}.${hmac}`;
 }
 
-function verifySessionToken(token) {
+function verifySessionToken(store, secret, token) {
   if (!token || typeof token !== 'string') return null;
   const parts = token.split('.');
   if (parts.length !== 2) return null;
   const [payload, hmac] = parts;
   const expectedHmac = crypto
-    .createHmac('sha256', sessionSecret)
+    .createHmac('sha256', secret)
     .update(payload)
     .digest('base64url');
-  if (hmac !== expectedHmac) return null;
+  const hmacBuf = Buffer.from(hmac);
+  const expectedBuf = Buffer.from(expectedHmac);
+  if (hmacBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(hmacBuf, expectedBuf)) {
+    return null;
+  }
   try {
     const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
     if (data.exp && data.exp < Date.now()) return null;
+    if (data.pv && data.pv !== getCredentialVersion(store, secret)) return null;
     return data;
   } catch {
     return null;
@@ -67,6 +96,7 @@ function parseCookies(header) {
  */
 function startFeedServer(store, bridge = {}) {
   const port = store.get('serverPort') || 3845;
+  const sessionSecret = getOrCreateSessionSecret(store);
   const app = express();
 
   // Parse body
@@ -81,17 +111,24 @@ function startFeedServer(store, bridge = {}) {
     next();
   });
 
-  // Transparently normalize /remote sub-paths for API and Feed requests
+  // Transparently normalize /remote and /search_engines sub-paths for API and Feed requests
   app.use((req, _res, next) => {
+    if (req.url.startsWith('/search_engines//')) {
+      req.url = req.url.replace(/^\/search_engines\/+/, '/search_engines/');
+    }
     if (req.url.startsWith('/remote/api/') || req.url.startsWith('/remote/feed/')) {
       req.url = req.url.slice('/remote'.length);
     } else if (req.url === '/remote/feeds.json') {
       req.url = '/feeds.json';
+    } else if (req.url.startsWith('/search_engines/api/')) {
+      req.url = req.url.slice('/search_engines'.length);
+    } else if (req.url.startsWith('/engines/api/')) {
+      req.url = req.url.slice('/engines'.length);
     }
     next();
   });
 
-  // Serve remote web static assets on both /remote-assets and /remote/remote-assets.
+  // Serve remote web static assets on /remote-assets, /remote/remote-assets, and /search_engines/assets.
   // In packaged builds with asarUnpack, resolve to app.asar.unpacked to avoid temporary file extraction.
   const unpackedWebDir = path.join(__dirname.replace(/app\.asar$/, 'app.asar.unpacked'), 'remote-web');
   const remoteWebDir = fs.existsSync(unpackedWebDir)
@@ -100,6 +137,31 @@ function startFeedServer(store, bridge = {}) {
   const staticMiddleware = express.static(remoteWebDir);
   app.use('/remote-assets', staticMiddleware);
   app.use('/remote/remote-assets', staticMiddleware);
+  app.use('/search_engines/assets', staticMiddleware);
+
+  // Serve favicons directly so browser /favicon.ico probes succeed
+  app.get(['/favicon.ico', '/remote/favicon.ico'], (_req, res) => {
+    const pngPath = path.join(remoteWebDir, 'favicon.png');
+    if (fs.existsSync(pngPath)) {
+      res.type('image/png');
+      return res.sendFile(pngPath);
+    }
+    return res.status(204).end();
+  });
+
+  app.get('/search_engines/favicon.ico', (_req, res) => {
+    const svgPath = path.join(remoteWebDir, 'search-favicon.svg');
+    const pngPath = path.join(remoteWebDir, 'favicon.png');
+    if (fs.existsSync(svgPath)) {
+      res.type('image/svg+xml');
+      return res.sendFile(svgPath);
+    }
+    if (fs.existsSync(pngPath)) {
+      res.type('image/png');
+      return res.sendFile(pngPath);
+    }
+    return res.status(204).end();
+  });
 
   // ── Public RSS Feed Endpoint ───────────────────────────────────────────────
   const feedHandler = (req, res, next) => {
@@ -139,7 +201,15 @@ function startFeedServer(store, bridge = {}) {
   // Also match when Tailscale Funnel /feed strips the /feed prefix:
   app.get('/:username([a-zA-Z0-9_.-]+)', (req, res, next) => {
     const u = req.params.username;
-    if (u === 'feeds.json' || u === 'remote' || u === 'remote-assets' || u.startsWith('api')) {
+    if (
+      u === 'feeds.json' ||
+      u === 'remote' ||
+      u === 'remote-assets' ||
+      u === 'search_engines' ||
+      u === 'engines' ||
+      u === 'favicon.ico' ||
+      u.startsWith('api')
+    ) {
       return next();
     }
     return feedHandler(req, res, next);
@@ -147,7 +217,7 @@ function startFeedServer(store, bridge = {}) {
 
   // ── Auth Endpoints ────────────────────────────────────────────────────────
   app.post('/api/login', (req, res) => {
-    const { username, password } = req.body || {};
+    const { username, password, rememberMe } = req.body || {};
     const expectedUser = store.get('remoteUsername') || 'admin';
     const expectedPass = store.get('remotePassword') || '';
 
@@ -156,14 +226,18 @@ function startFeedServer(store, bridge = {}) {
     }
 
     if (username === expectedUser && password === expectedPass) {
-      const token = createSessionToken(username);
-      res.cookie('unsocial_session', token, {
+      const stayLoggedIn = Boolean(rememberMe);
+      const token = createSessionToken(store, sessionSecret, username, stayLoggedIn);
+      const cookieOpts = {
         httpOnly: true,
         sameSite: 'lax',
         path: '/',
-        maxAge: 30 * 24 * 3600 * 1000,
-      });
-      return res.json({ success: true, token, username });
+      };
+      if (stayLoggedIn) {
+        cookieOpts.maxAge = 365 * 24 * 3600 * 1000;
+      }
+      res.cookie('unsocial_session', token, cookieOpts);
+      return res.json({ success: true, token, username, rememberMe: stayLoggedIn });
     }
 
     return res.status(401).json({ error: 'Invalid username or password' });
@@ -183,7 +257,7 @@ function startFeedServer(store, bridge = {}) {
       : null;
     const token = cookieToken || headerToken;
 
-    const session = verifySessionToken(token);
+    const session = verifySessionToken(store, sessionSecret, token);
     if (session) {
       req.user = session;
       return next();
@@ -193,7 +267,218 @@ function startFeedServer(store, bridge = {}) {
   }
 
   app.get('/api/session', requireWebAuth, (req, res) => {
-    res.json({ authenticated: true, username: req.user.u });
+    const response = {
+      authenticated: true,
+      username: req.user.u,
+      rememberMe: Boolean(req.user.rem),
+    };
+    // Sliding refresh for "Stay logged in" sessions older than 30 days
+    if (req.user.rem && req.user.exp && req.user.exp - Date.now() < 335 * 86400 * 1000) {
+      const refreshedToken = createSessionToken(store, sessionSecret, req.user.u, true);
+      res.cookie('unsocial_session', refreshedToken, {
+        httpOnly: true,
+        sameSite: 'lax',
+        path: '/',
+        maxAge: 365 * 24 * 3600 * 1000,
+      });
+      response.token = refreshedToken;
+    }
+    res.json(response);
+  });
+
+  // ── Search Engines API (protected by same credentials as /remote) ─────────
+  function getSearchEngineState() {
+    const rawEngines = Array.isArray(store.get('searchEngines')) ? store.get('searchEngines') : [];
+    const rawGroups = Array.isArray(store.get('searchEngineGroups')) ? store.get('searchEngineGroups') : [];
+    const validEngineIds = new Set(rawEngines.map((e) => e.id));
+    const groups = rawGroups.map((g) => ({
+      ...g,
+      engineIds: Array.isArray(g.engineIds)
+        ? [...new Set(g.engineIds.filter((id) => validEngineIds.has(id)))]
+        : [],
+    }));
+    return { engines: rawEngines, groups };
+  }
+
+  function validateEngineInput(name, urlTemplate) {
+    const cleanName = typeof name === 'string' ? name.trim() : '';
+    const cleanUrl = typeof urlTemplate === 'string' ? urlTemplate.trim() : '';
+    if (!cleanName) throw new Error('Search engine name is required');
+    if (!cleanUrl) throw new Error('Search URL template is required');
+    if (!/^https?:\/\//i.test(cleanUrl)) {
+      throw new Error('URL template must start with http:// or https://');
+    }
+    if (!cleanUrl.includes('%s')) {
+      throw new Error('URL template must include %s where the search query goes');
+    }
+    return { cleanName, cleanUrl };
+  }
+
+  app.get('/api/search-engines', requireWebAuth, (_req, res) => {
+    res.json(getSearchEngineState());
+  });
+
+  app.post('/api/search-engines/engine', requireWebAuth, (req, res) => {
+    try {
+      const { name, urlTemplate, groupIds } = req.body || {};
+      const { cleanName, cleanUrl } = validateEngineInput(name, urlTemplate);
+
+      const { engines, groups } = getSearchEngineState();
+      const newEngine = {
+        id: `se_${crypto.randomBytes(6).toString('hex')}`,
+        name: cleanName,
+        urlTemplate: cleanUrl,
+        createdAt: new Date().toISOString(),
+      };
+      const nextEngines = [...engines, newEngine];
+
+      let nextGroups = groups;
+      if (Array.isArray(groupIds) && groupIds.length > 0) {
+        const targetGroupIds = new Set(groupIds);
+        nextGroups = groups.map((g) =>
+          targetGroupIds.has(g.id)
+            ? { ...g, engineIds: [...new Set([...g.engineIds, newEngine.id])] }
+            : g
+        );
+      }
+
+      store.set('searchEngines', nextEngines);
+      store.set('searchEngineGroups', nextGroups);
+      res.json({ success: true, engine: newEngine, engines: nextEngines, groups: nextGroups });
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+
+  app.post('/api/search-engines/engine/update', requireWebAuth, (req, res) => {
+    try {
+      const { id, name, urlTemplate, groupIds } = req.body || {};
+      if (!id) throw new Error('Engine ID is required');
+      const { cleanName, cleanUrl } = validateEngineInput(name, urlTemplate);
+
+      const { engines, groups } = getSearchEngineState();
+      const idx = engines.findIndex((e) => e.id === id);
+      if (idx === -1) throw new Error('Search engine not found');
+
+      const updatedEngine = {
+        ...engines[idx],
+        name: cleanName,
+        urlTemplate: cleanUrl,
+        updatedAt: new Date().toISOString(),
+      };
+      const nextEngines = engines.slice();
+      nextEngines[idx] = updatedEngine;
+
+      let nextGroups = groups;
+      if (Array.isArray(groupIds)) {
+        const targetGroupIds = new Set(groupIds);
+        nextGroups = groups.map((g) => {
+          const without = g.engineIds.filter((eid) => eid !== id);
+          return {
+            ...g,
+            engineIds: targetGroupIds.has(g.id) ? [...without, id] : without,
+          };
+        });
+      }
+
+      store.set('searchEngines', nextEngines);
+      store.set('searchEngineGroups', nextGroups);
+      res.json({ success: true, engine: updatedEngine, engines: nextEngines, groups: nextGroups });
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+
+  app.post('/api/search-engines/engine/delete', requireWebAuth, (req, res) => {
+    try {
+      const { id } = req.body || {};
+      if (!id) throw new Error('Engine ID is required');
+
+      const { engines, groups } = getSearchEngineState();
+      const nextEngines = engines.filter((e) => e.id !== id);
+      const nextGroups = groups.map((g) => ({
+        ...g,
+        engineIds: g.engineIds.filter((eid) => eid !== id),
+      }));
+
+      store.set('searchEngines', nextEngines);
+      store.set('searchEngineGroups', nextGroups);
+      res.json({ success: true, engines: nextEngines, groups: nextGroups });
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+
+  app.post('/api/search-engines/group', requireWebAuth, (req, res) => {
+    try {
+      const { name, engineIds } = req.body || {};
+      const cleanName = typeof name === 'string' ? name.trim() : '';
+      if (!cleanName) throw new Error('Group name is required');
+
+      const { engines, groups } = getSearchEngineState();
+      const validIds = new Set(engines.map((e) => e.id));
+      const cleanEngineIds = Array.isArray(engineIds)
+        ? [...new Set(engineIds.filter((eid) => validIds.has(eid)))]
+        : [];
+
+      const newGroup = {
+        id: `grp_${crypto.randomBytes(6).toString('hex')}`,
+        name: cleanName,
+        engineIds: cleanEngineIds,
+        createdAt: new Date().toISOString(),
+      };
+      const nextGroups = [...groups, newGroup];
+      store.set('searchEngineGroups', nextGroups);
+      res.json({ success: true, group: newGroup, engines, groups: nextGroups });
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+
+  app.post('/api/search-engines/group/update', requireWebAuth, (req, res) => {
+    try {
+      const { id, name, engineIds } = req.body || {};
+      if (!id) throw new Error('Group ID is required');
+      const cleanName = typeof name === 'string' ? name.trim() : '';
+      if (!cleanName) throw new Error('Group name is required');
+
+      const { engines, groups } = getSearchEngineState();
+      const idx = groups.findIndex((g) => g.id === id);
+      if (idx === -1) throw new Error('Group not found');
+
+      const validIds = new Set(engines.map((e) => e.id));
+      const cleanEngineIds = Array.isArray(engineIds)
+        ? [...new Set(engineIds.filter((eid) => validIds.has(eid)))]
+        : groups[idx].engineIds;
+
+      const updatedGroup = {
+        ...groups[idx],
+        name: cleanName,
+        engineIds: cleanEngineIds,
+        updatedAt: new Date().toISOString(),
+      };
+      const nextGroups = groups.slice();
+      nextGroups[idx] = updatedGroup;
+
+      store.set('searchEngineGroups', nextGroups);
+      res.json({ success: true, group: updatedGroup, engines, groups: nextGroups });
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+
+  app.post('/api/search-engines/group/delete', requireWebAuth, (req, res) => {
+    try {
+      const { id } = req.body || {};
+      if (!id) throw new Error('Group ID is required');
+
+      const { engines, groups } = getSearchEngineState();
+      const nextGroups = groups.filter((g) => g.id !== id);
+      store.set('searchEngineGroups', nextGroups);
+      res.json({ success: true, engines, groups: nextGroups });
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
   });
 
   // ── Remote API: Platforms Status ──────────────────────────────────────────
@@ -501,6 +786,20 @@ function startFeedServer(store, bridge = {}) {
     } else {
       res.redirect('/');
     }
+  });
+
+  app.get(['/search_engines', '/search_engines/'], (_req, res) => {
+    const searchEnginesPath = path.join(remoteWebDir, 'search-engines.html');
+    if (fs.existsSync(searchEnginesPath)) {
+      res.sendFile(searchEnginesPath);
+    } else {
+      res.status(404).send('Search Engines UI not found');
+    }
+  });
+
+  app.get(['/engines', '/engines/'], (req, res) => {
+    const qs = req.originalUrl.includes('?') ? req.originalUrl.slice(req.originalUrl.indexOf('?')) : '';
+    res.redirect(302, `/search_engines/${qs}`);
   });
 
   // Listen on 0.0.0.0 so Tailscale Funnel / Tailscale IP and LAN can connect

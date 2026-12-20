@@ -125,8 +125,11 @@ const store = new Store({
     feedPublicBaseUrl: '', // Optional origin for RSS/Atom self-links (LAN / port proxy); empty = localhost
     remoteUsername: 'admin',
     remotePassword: '',
+    remoteSessionSecret: '',
     remoteWebUrl: '',
     remoteWebEnabled: true,
+    searchEngines: [],
+    searchEngineGroups: [],
     windowState: {
       width: 960,
       height: 700,

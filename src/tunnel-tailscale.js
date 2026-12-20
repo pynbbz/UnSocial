@@ -271,10 +271,14 @@ function scheduleReconnect(store, delayMs = 5000, reason = '') {
       }
 
       const port = store.get('serverPort');
-      const reset = await runCommand(['funnel', 'reset']);
-      if (reset.output) appendLog(`[reset] ${reset.output}`);
+      await runCommand(['serve', '--set-path', '/remote', 'off']);
+      await runCommand(['serve', '--set-path', '/feed', 'off']);
+      await runCommand(['serve', '--set-path', '/search_engines', 'off']);
 
-      const r = await runCommand(['funnel', '--bg', String(port)], { timeoutMs: 30000 });
+      const rRemote = await runCommand(['funnel', '--bg', '--set-path', '/remote', String(port)], { timeoutMs: 30000 });
+      const rFeed = await runCommand(['funnel', '--bg', '--set-path', '/feed', String(port)], { timeoutMs: 30000 });
+      const rSearch = await runCommand(['funnel', '--bg', '--set-path', '/search_engines', `http://127.0.0.1:${port}/search_engines`], { timeoutMs: 30000 });
+      const r = !rRemote.success ? rRemote : !rFeed.success ? rFeed : rSearch;
       appendLog(r.output || (r.success ? 'Funnel started' : 'Funnel command failed'));
 
       if (!r.success) {
@@ -309,13 +313,17 @@ async function startTunnel(store) {
   tunnelLog = [];
   appendLog(`[tailscale] funnel --bg --set-path /remote ${port}`);
   appendLog(`[tailscale] funnel --bg --set-path /feed ${port}`);
+  appendLog(`[tailscale] funnel --bg --set-path /search_engines http://127.0.0.1:${port}/search_engines`);
 
-  // Only turn off our specific /remote and /feed forwards first so we don't clobber other services (e.g. /reader)
+  // Only turn off our specific /remote, /feed, and /search_engines forwards first so we don't clobber other services (e.g. /reader)
   await runCommand(['serve', '--set-path', '/remote', 'off']);
   await runCommand(['serve', '--set-path', '/feed', 'off']);
+  await runCommand(['serve', '--set-path', '/search_engines', 'off']);
 
-  await runCommand(['funnel', '--bg', '--set-path', '/remote', String(port)], { timeoutMs: 30000 });
-  const r = await runCommand(['funnel', '--bg', '--set-path', '/feed', String(port)], { timeoutMs: 30000 });
+  const rRemote = await runCommand(['funnel', '--bg', '--set-path', '/remote', String(port)], { timeoutMs: 30000 });
+  const rFeed = await runCommand(['funnel', '--bg', '--set-path', '/feed', String(port)], { timeoutMs: 30000 });
+  const rSearch = await runCommand(['funnel', '--bg', '--set-path', '/search_engines', `http://127.0.0.1:${port}/search_engines`], { timeoutMs: 30000 });
+  const r = !rRemote.success ? rRemote : !rFeed.success ? rFeed : rSearch;
   appendLog(r.output || (r.success ? 'Funnel started' : 'Funnel failed'));
 
   if (!r.success) {
@@ -331,7 +339,7 @@ async function startTunnel(store) {
 }
 
 /**
- * Stop Funnel for /remote and /feed without clearing other node configurations.
+ * Stop Funnel for /remote, /feed, and /search_engines without clearing other node configurations.
  */
 async function stopTunnel() {
   desiredState = 'stopped';
@@ -340,7 +348,8 @@ async function stopTunnel() {
   retryCount = 0;
   await runCommand(['serve', '--set-path', '/remote', 'off']);
   await runCommand(['serve', '--set-path', '/feed', 'off']);
-  appendLog('Funnel /remote and /feed stopped');
+  await runCommand(['serve', '--set-path', '/search_engines', 'off']);
+  appendLog('Funnel /remote, /feed, and /search_engines stopped');
   setStatus('stopped');
 }
 
