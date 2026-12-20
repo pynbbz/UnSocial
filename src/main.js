@@ -48,20 +48,35 @@ if (portableDir) {
 
   app.setPath('userData', newUserData);
 } else if (process.platform === 'darwin') {
-  // Optional user-configured data directory via env var (e.g. for cloud-synced folders)
-  const envUserData = (process.env.UNSOCIAL_USER_DATA || '').trim();
-  if (envUserData) {
+  // Resolve optional user-configured data directory (e.g. a cloud-synced folder)
+  // without hardcoding any machine-specific paths in the repository:
+  // 1) UNSOCIAL_USER_DATA environment variable
+  // 2) Local pointer file `userdata-path.txt` inside Electron's default userData dir
+  //    (works for both /Applications/UnSocial.app and local `npm start` runs)
+  // 3) Portable mode: `UnSocial-userdata` beside the .app bundle when launched outside /Applications
+  const os = require('os');
+  const expandHome = (p) => (p.startsWith('~/') ? path.join(os.homedir(), p.slice(2)) : p);
+
+  let customUserData = (process.env.UNSOCIAL_USER_DATA || '').trim();
+  if (!customUserData) {
     try {
-      fs.mkdirSync(envUserData, { recursive: true });
-      app.setPath('userData', envUserData);
+      const pointerFile = path.join(app.getPath('userData'), 'userdata-path.txt');
+      if (fs.existsSync(pointerFile)) {
+        const targetDir = fs.readFileSync(pointerFile, 'utf-8').trim();
+        if (targetDir) customUserData = targetDir;
+      }
+    } catch (_) {}
+  }
+
+  if (customUserData) {
+    const resolvedDir = path.resolve(expandHome(customUserData));
+    try {
+      fs.mkdirSync(resolvedDir, { recursive: true });
+      app.setPath('userData', resolvedDir);
     } catch (err) {
-      console.error('[UserData] Failed to use UNSOCIAL_USER_DATA:', err.message);
+      console.error('[UserData] Failed to use custom userData directory:', err.message);
     }
   } else if (app.isPackaged) {
-    // macOS portable mode: if launched outside /Applications, store UnSocial-userdata
-    // beside the .app bundle (skipping read-only mounts such as a DMG).
-    // If launched from /Applications, allow an optional local pointer file in the default
-    // Application Support directory (`userdata-path.txt`) to redirect userData.
     const appBundlePath = app.getAppPath().replace(/\/Contents\/Resources\/app(\.asar)?$/, '');
     const appDir = path.dirname(appBundlePath);
     if (!appDir.startsWith('/Applications')) {
@@ -74,16 +89,6 @@ if (portableDir) {
       } catch (err) {
         console.warn('[UserData] Portable directory not writable, using default userData:', err.message);
       }
-    } else {
-      try {
-        const pointerFile = path.join(app.getPath('userData'), 'userdata-path.txt');
-        if (fs.existsSync(pointerFile)) {
-          const targetDir = fs.readFileSync(pointerFile, 'utf-8').trim();
-          if (targetDir && fs.existsSync(targetDir)) {
-            app.setPath('userData', targetDir);
-          }
-        }
-      } catch (_) {}
     }
   }
 }
@@ -1772,14 +1777,16 @@ function recordCustomFeedSuccess(username, loginState) {
   notifyFeedsUpdated();
 }
 
-/** Clear pause / error state for all login feeds on a domain after a verified re-login. */
+/** Clear pause / error state for all custom feeds on a domain after a verified or confirmed login. */
 function markCustomDomainLoggedIn(domain, username, authCookieNames) {
   const nowIso = new Date().toISOString();
-  const feeds = store.get('feeds').map((f) => {
+  const updatedUsernames = [];
+  const feeds = (store.get('feeds') || []).map((f) => {
     if ((f.platform || 'instagram') !== 'custom') return f;
-    const isTarget = username && f.username === username;
-    const sameDomain = domain && getFeedBaseDomain(f) === domain && (f.usesLogin || f.loginError || f.loginPaused);
+    const isTarget = Boolean(username && f.username === username);
+    const sameDomain = Boolean(domain && getFeedBaseDomain(f) === domain);
     if (!isTarget && !sameDomain) return f;
+    updatedUsernames.push(f.username);
     return {
       ...f,
       usesLogin: true,
@@ -1794,12 +1801,11 @@ function markCustomDomainLoggedIn(domain, username, authCookieNames) {
     };
   });
   store.set('feeds', feeds);
-  for (const f of feeds) {
-    if ((f.platform || 'instagram') === 'custom' && domain && getFeedBaseDomain(f) === domain) {
-      resolveNotificationsForFeed(f.username);
-    }
+  for (const u of updatedUsernames) {
+    resolveNotificationsForFeed(u);
   }
   notifyFeedsUpdated();
+  return { updatedCount: updatedUsernames.length, updatedUsernames };
 }
 
 /**
@@ -1810,13 +1816,19 @@ async function checkCustomFeedsLoginStatus() {
   try {
     const initialFeeds = store.get('feeds') || [];
 
-    // Pre-fetch cookies per unique custom domain before mutating live store
+    // Pre-fetch cookies once for all custom domains before mutating live store
     const domainStatusCache = new Map();
-    for (const f of initialFeeds) {
-      if ((f.platform || 'instagram') !== 'custom' || !f.usesLogin) continue;
-      const domain = getFeedBaseDomain(f);
-      if (!domain || domainStatusCache.has(domain)) continue;
-      domainStatusCache.set(domain, await getSiteCookies(f.fullUrl || f.url));
+    const hasCustomLoginFeeds = initialFeeds.some(
+      (f) => (f.platform || 'instagram') === 'custom' && f.usesLogin
+    );
+    if (hasCustomLoginFeeds) {
+      const allCookies = await session.defaultSession.cookies.get({});
+      for (const f of initialFeeds) {
+        if ((f.platform || 'instagram') !== 'custom' || !f.usesLogin) continue;
+        const domain = getFeedBaseDomain(f);
+        if (!domain || domainStatusCache.has(domain)) continue;
+        domainStatusCache.set(domain, await getSiteCookies(f.fullUrl || f.url, allCookies));
+      }
     }
 
     // Re-read latest feeds after async cookie queries so concurrent writes are never clobbered
@@ -1852,7 +1864,7 @@ async function checkCustomFeedsLoginStatus() {
       const isPhpBB = isPhpBBSite(status.all, domain);
       if (isPhpBB) {
         if (status.isPhpBBLoggedIn && !f.loginLockedOut) {
-          if (f.loggedIn !== true || f.loginError) {
+          if (f.loggedIn !== true || f.loginError || f.loginPaused) {
             f.loggedIn = true;
             f.loginError = false;
             f.loginPaused = false;
@@ -2869,13 +2881,18 @@ async function refreshFeedCore(username, platform) {
 
   const latestPostDate = computeLatestPostDate(profileData.posts, null);
 
+  const targetDomain = platform === 'custom' && storedFeed ? getFeedBaseDomain(storedFeed) : '';
+  const shouldSyncSiblingDomain = platform === 'custom' && targetDomain && profileData.loginState === 'logged-in';
+  const siblingResolvedUsernames = [];
+  const nowIso = new Date().toISOString();
+
   let updatedEntry = null;
   const feeds = (store.get('feeds') || []).map((f) => {
     if (f.username === username && (f.platform || 'instagram') === platform) {
       const { needsTwitterAllRefresh: _clearedMigrationFlag, ...restFeed } = f;
       const next = {
         ...restFeed,
-        lastChecked: new Date().toISOString(),
+        lastChecked: nowIso,
         postCount: genResultRef?.postCount ?? profileData.posts.length,
         latestPostDate: latestPostDate || f.latestPostDate || null,
       };
@@ -2885,9 +2902,31 @@ async function refreshFeedCore(username, platform) {
       updatedEntry = next;
       return next;
     }
+    if (
+      shouldSyncSiblingDomain &&
+      (f.platform || 'instagram') === 'custom' &&
+      getFeedBaseDomain(f) === targetDomain &&
+      (f.loginError || f.loginPaused || (f.usesLogin && f.loggedIn !== true))
+    ) {
+      siblingResolvedUsernames.push(f.username);
+      return {
+        ...f,
+        usesLogin: true,
+        loggedIn: true,
+        loginVerifiedAt: nowIso,
+        loginError: false,
+        loginPaused: false,
+        loginPausedAt: null,
+        loginLockedOut: false,
+        lastError: null,
+      };
+    }
     return f;
   });
   store.set('feeds', feeds);
+  for (const u of siblingResolvedUsernames) {
+    resolveNotificationsForFeed(u);
+  }
 
   notifyFeedsUpdated();
   return updatedEntry;
@@ -3353,7 +3392,7 @@ async function confirmCustomLoginCore(username) {
   const { nonNoise, authLike } = await getSiteCookies(targetUrl);
   const authCookieNames = (authLike.length > 0 ? authLike : nonNoise).map((c) => c.name);
 
-  markCustomDomainLoggedIn(targetDomain, username, authCookieNames);
+  const { updatedCount } = markCustomDomainLoggedIn(targetDomain, username, authCookieNames);
 
   let refreshed = false;
   let refreshError = null;
@@ -3364,6 +3403,9 @@ async function confirmCustomLoginCore(username) {
     refreshError = err.message;
   }
 
+  // Wake up background scheduler so any newly unpaused sibling feeds on this domain refresh on schedule
+  scheduleNextRefresh();
+
   return {
     success: true,
     usesLogin: true,
@@ -3371,6 +3413,8 @@ async function confirmCustomLoginCore(username) {
     refreshed,
     refreshError,
     cookieCount: nonNoise.length,
+    confirmedCount: updatedCount,
+    domain: targetDomain,
   };
 }
 

@@ -1727,6 +1727,8 @@ function buildFeedCard(feed, precomputedIssueInfo = null) {
             const res = await window.api.confirmCustomLogin(feed.username);
             if (res?.refreshError) {
               toast(`Confirmed login, but refresh failed: ${res.refreshError}`, 'error');
+            } else if (res?.confirmedCount > 1 && res?.domain) {
+              toast(`Confirmed login for ${res.confirmedCount} feeds on ${res.domain} & refreshed @${feed.username}!`, 'success');
             } else {
               toast(`Confirmed login & refreshed @${feed.username}!`, 'success');
             }
@@ -1900,6 +1902,8 @@ function buildFeedCard(feed, precomputedIssueInfo = null) {
           const res = await window.api.confirmCustomLogin(feed.username);
           if (res?.refreshError) {
             toast(`Confirmed login, but refresh failed: ${res.refreshError}`, 'error');
+          } else if (res?.confirmedCount > 1 && res?.domain) {
+            toast(`Confirmed login for ${res.confirmedCount} feeds on ${res.domain} & refreshed @${feed.username}!`, 'success');
           } else {
             toast(`Confirmed login & refreshed @${feed.username}!`, 'success');
           }

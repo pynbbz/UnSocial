@@ -54,6 +54,8 @@ function isPhpBBSite(cookies, domain = '') {
  */
 function isGuestSession(cookies) {
   if (!Array.isArray(cookies)) return false;
+  // Never classify as guest if a valid registered user ID cookie (_u > 1) is present
+  if (hasPhpBBUid(cookies)) return false;
   // phpBB: [prefix]_u === '1' means anonymous/guest
   const uCookie = cookies.find((c) => {
     if (!/(^|_)u$/i.test(c.name)) return false;
@@ -73,12 +75,11 @@ function isGuestSession(cookies) {
  */
 function hasPhpBBUid(cookies) {
   if (!Array.isArray(cookies)) return false;
-  const uCookie = cookies.find((c) => /(^|_)u$/i.test(c.name));
-  if (uCookie) {
-    const uid = parseInt(String(uCookie.value || '').replace(/['"]/g, '').trim(), 10);
+  return cookies.some((c) => {
+    if (!/(^|_)u$/i.test(c.name)) return false;
+    const uid = parseInt(String(c.value || '').replace(/['"]/g, '').trim(), 10);
     return !isNaN(uid) && uid > 1;
-  }
-  return false;
+  });
 }
 
 /**
@@ -296,14 +297,18 @@ function cookieMatchesDomain(cookieDomain, hostname, baseDomain) {
   );
 }
 
-async function getSiteCookies(rawUrl) {
+async function getSiteCookies(rawUrl, prefetchedAllCookies = null) {
   const { hostname, baseDomain } = getDomainPartsFromUrl(rawUrl);
   if (!hostname) return { all: [], nonNoise: [], authLike: [], isGuest: false, isPhpBBLoggedIn: false };
 
   try {
-    const domainCookies = await session.defaultSession.cookies.get({ domain: baseDomain });
+    // Must query the full cookie jar (or use a prefetched snapshot) because Chromium's
+    // cookies.get({ domain: baseDomain }) omits host-only subdomain cookies (e.g. forum.example.org).
+    const allCookies = Array.isArray(prefetchedAllCookies)
+      ? prefetchedAllCookies
+      : await session.defaultSession.cookies.get({});
     const nowSec = Date.now() / 1000;
-    const matching = domainCookies.filter((c) => {
+    const matching = allCookies.filter((c) => {
       if (!c || !c.name || !c.value) return false;
       if (c.expirationDate && c.expirationDate < nowSec) return false;
       return cookieMatchesDomain(c.domain, hostname, baseDomain);
@@ -347,8 +352,9 @@ async function clearSiteCookiesAndStorage(rawUrl, preserveCloudflare = true) {
   } catch (_) {}
 
   try {
-    const domainCookies = await session.defaultSession.cookies.get({ domain: baseDomain });
-    for (const cookie of domainCookies) {
+    // Query full cookie jar so host-only subdomain cookies (e.g. forum.example.org) are also cleared
+    const allCookies = await session.defaultSession.cookies.get({});
+    for (const cookie of allCookies) {
       if (cookieMatchesDomain(cookie.domain, hostname, baseDomain)) {
         // Preserve Cloudflare clearance cookies so clearing session cookies doesn't trap the user in Cloudflare challenge loops
         if (preserveCloudflare && /^(__cf|cf_clearance|_cfuvid)/i.test(cookie.name)) {

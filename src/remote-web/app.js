@@ -812,6 +812,8 @@
           });
           if (res?.refreshError) {
             showToast(`Marked logged in, but refresh failed: ${res.refreshError}`, 4500);
+          } else if (res?.confirmedCount > 1 && res?.domain) {
+            showToast(`Confirmed login for ${res.confirmedCount} feeds on ${res.domain}!`);
           } else {
             showToast(`Confirmed login for @${username}!`);
           }
