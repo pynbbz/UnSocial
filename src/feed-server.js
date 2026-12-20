@@ -330,6 +330,7 @@ function startFeedServer(store, bridge = {}) {
     'feeds.json',
     'remote',
     'search_engines',
+    'search_engine',
     'engines',
     'api',
     'robots.txt',
@@ -446,12 +447,14 @@ function startFeedServer(store, bridge = {}) {
     const cleanName = typeof name === 'string' ? name.trim() : '';
     const cleanUrl = typeof urlTemplate === 'string' ? urlTemplate.trim() : '';
     if (!cleanName) throw new Error('Search engine name is required');
-    if (!cleanUrl) throw new Error('Search URL template is required');
+    if (!cleanUrl) throw new Error('URL is required');
     if (!/^https?:\/\//i.test(cleanUrl)) {
-      throw new Error('URL template must start with http:// or https://');
+      throw new Error('URL must start with http:// or https://');
     }
-    if (!cleanUrl.includes('%s')) {
-      throw new Error('URL template must include %s where the search query goes');
+    try {
+      new URL(cleanUrl.replace(/%s/g, 'query'));
+    } catch {
+      throw new Error('Please enter a valid http:// or https:// URL');
     }
     return { cleanName, cleanUrl };
   }
@@ -880,7 +883,7 @@ function startFeedServer(store, bridge = {}) {
     }
   });
 
-  app.get(['/engines', '/engines/'], (req, res) => {
+  app.get(['/engines', '/engines/', '/search_engine', '/search_engine/'], (req, res) => {
     const qs = req.originalUrl.includes('?') ? req.originalUrl.slice(req.originalUrl.indexOf('?')) : '';
     res.redirect(302, `/search_engines/${qs}`);
   });

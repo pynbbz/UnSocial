@@ -4,12 +4,25 @@
   'use strict';
 
   const SELECTED_STORAGE_KEY = 'unsocial_se_selected_ids';
+  const EXPANDED_STORAGE_KEY = 'unsocial_se_expanded_groups';
+
+  // Consistent Minimal Monochrome Outline SVG Icons
+  const ICONS = {
+    eye: `<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"></path><circle cx="12" cy="12" r="3"></circle></svg>`,
+    eyeOff: `<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"></path><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c6.5 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"></path><path d="M6.61 6.61A13.52 13.52 0 0 0 2 12s3.5 7 10 7a9.74 9.74 0 0 0 5.39-1.61"></path><line x1="2" y1="2" x2="22" y2="22"></line></svg>`,
+    chevronRight: `<svg class="se-chevron" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>`,
+    edit: `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"></path></svg>`,
+    removeFromGroup: `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><line x1="8" y1="12" x2="16" y2="12"></line></svg>`,
+    trash: `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>`,
+    externalLink: `<svg class="se-direct-icon" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>`,
+  };
 
   // State
   let authToken = localStorage.getItem('unsocial_remote_token') || sessionStorage.getItem('unsocial_remote_token') || '';
   let engines = [];
   let groups = [];
-  let selectedEngineIds = loadSavedSelection();
+  let selectedEngineIds = loadSavedSet(SELECTED_STORAGE_KEY);
+  let expandedGroupIds = loadSavedSet(EXPANDED_STORAGE_KEY);
 
   // DOM Elements
   const viewLogin = document.getElementById('view-login');
@@ -26,8 +39,8 @@
   const searchQueryInput = document.getElementById('search-query-input');
   const btnClearQuery = document.getElementById('btn-clear-query');
   const searchCountPill = document.getElementById('search-count-pill');
+  const selectionBar = document.getElementById('selection-bar');
   const selectionSummary = document.getElementById('selection-summary');
-  const btnSelectAll = document.getElementById('btn-select-all');
   const btnClearSelection = document.getElementById('btn-clear-selection');
 
   const popupBlockedBanner = document.getElementById('popup-blocked-banner');
@@ -39,8 +52,8 @@
   const groupsCountBadge = document.getElementById('groups-count-badge');
   const btnAddGroup = document.getElementById('btn-add-group');
 
-  const enginesList = document.getElementById('engines-list');
-  const enginesCountBadge = document.getElementById('engines-count-badge');
+  const ungroupedList = document.getElementById('ungrouped-list');
+  const ungroupedCountBadge = document.getElementById('ungrouped-count-badge');
   const btnAddEngine = document.getElementById('btn-add-engine');
 
   // Engine modal
@@ -51,9 +64,12 @@
   const engineNameInput = document.getElementById('engine-name-input');
   const engineUrlInput = document.getElementById('engine-url-input');
   const engineUrlPreviewWrap = document.getElementById('engine-url-preview-wrap');
+  const engineUrlPreviewLabel = document.getElementById('engine-url-preview-label');
   const engineUrlPreviewText = document.getElementById('engine-url-preview-text');
   const engineGroupsPickerWrap = document.getElementById('engine-groups-picker-wrap');
   const engineGroupsPicker = document.getElementById('engine-groups-picker');
+  const btnEnginePickAll = document.getElementById('btn-engine-pick-all');
+  const btnEnginePickNone = document.getElementById('btn-engine-pick-none');
   const engineFormError = document.getElementById('engine-form-error');
   const btnSaveEngine = document.getElementById('btn-save-engine');
 
@@ -81,9 +97,9 @@
   }
 
   // ── Persistence Helpers ───────────────────────────────────────────────────
-  function loadSavedSelection() {
+  function loadSavedSet(key) {
     try {
-      const raw = localStorage.getItem(SELECTED_STORAGE_KEY);
+      const raw = localStorage.getItem(key);
       if (!raw) return new Set();
       const parsed = JSON.parse(raw);
       return Array.isArray(parsed) ? new Set(parsed) : new Set();
@@ -92,22 +108,40 @@
     }
   }
 
-  function persistSelection() {
+  function persistSet(key, set) {
     try {
-      localStorage.setItem(SELECTED_STORAGE_KEY, JSON.stringify([...selectedEngineIds]));
+      localStorage.setItem(key, JSON.stringify([...set]));
     } catch (_) {}
   }
 
-  function pruneSelection() {
-    const validIds = new Set(engines.map((e) => e.id));
-    let changed = false;
+  function persistSelection() {
+    persistSet(SELECTED_STORAGE_KEY, selectedEngineIds);
+  }
+
+  function persistExpanded() {
+    persistSet(EXPANDED_STORAGE_KEY, expandedGroupIds);
+  }
+
+  function pruneState() {
+    const validEngineIds = new Set(engines.map((e) => e.id));
+    let selChanged = false;
     for (const id of [...selectedEngineIds]) {
-      if (!validIds.has(id)) {
+      if (!validEngineIds.has(id)) {
         selectedEngineIds.delete(id);
-        changed = true;
+        selChanged = true;
       }
     }
-    if (changed) persistSelection();
+    if (selChanged) persistSelection();
+
+    const validGroupIds = new Set(groups.map((g) => g.id));
+    let expChanged = false;
+    for (const id of [...expandedGroupIds]) {
+      if (!validGroupIds.has(id)) {
+        expandedGroupIds.delete(id);
+        expChanged = true;
+      }
+    }
+    if (expChanged) persistExpanded();
   }
 
   // ── Helper: API Request ───────────────────────────────────────────────────
@@ -164,7 +198,7 @@
 
   // ── Toast Notifications ───────────────────────────────────────────────────
   let toastTimer = null;
-  function showToast(msg, duration = 3000) {
+  function showToast(msg, duration = 2600) {
     if (toastTimer) clearTimeout(toastTimer);
     toastEl.textContent = msg;
     toastEl.style.display = 'block';
@@ -201,16 +235,19 @@
       searchQueryInput.value = initialQ;
       btnClearQuery.style.display = 'flex';
     }
-    setTimeout(() => {
-      try { searchQueryInput.focus(); } catch (_) {}
-    }, 30);
+    // Only auto-focus on wider viewports so mobile doesn't pop up keyboard immediately
+    if (window.innerWidth > 640) {
+      setTimeout(() => {
+        try { searchQueryInput.focus(); } catch (_) {}
+      }, 30);
+    }
   }
 
   // ── Password Visibility Toggle ────────────────────────────────────────────
   btnTogglePass.addEventListener('click', () => {
     const isPass = loginPass.type === 'password';
     loginPass.type = isPass ? 'text' : 'password';
-    btnTogglePass.textContent = isPass ? '🙈' : '👁️';
+    btnTogglePass.innerHTML = isPass ? ICONS.eyeOff : ICONS.eye;
   });
 
   // ── Auth Handling ─────────────────────────────────────────────────────────
@@ -253,7 +290,7 @@
         localStorage.removeItem('unsocial_remote_token');
       }
       showMain();
-      showToast('Signed in successfully');
+      showToast('Signed in');
     } catch (err) {
       loginError.textContent = err.message;
       loginError.style.display = 'block';
@@ -301,7 +338,7 @@
       const data = await api('/api/search-engines');
       engines = Array.isArray(data.engines) ? data.engines : [];
       groups = Array.isArray(data.groups) ? data.groups : [];
-      pruneSelection();
+      pruneState();
       renderAll();
     } catch (err) {
       if (err.status !== 401) {
@@ -313,14 +350,14 @@
   function renderAll() {
     renderSelectionSummary();
     renderGroups();
-    renderEngines();
+    renderUngrouped();
   }
 
   function syncSelectionUI() {
     renderSelectionSummary();
 
     const groupMap = new Map(groups.map((g) => [g.id, g]));
-    groupsList.querySelectorAll('.se-item-card[data-group-id]').forEach((card) => {
+    groupsList.querySelectorAll('.se-group-card[data-group-id]').forEach((card) => {
       const group = groupMap.get(card.dataset.groupId);
       if (!group) return;
       const state = getGroupCheckState(group);
@@ -331,15 +368,13 @@
         cb.checked = state === 'all';
         cb.indeterminate = state === 'partial';
       }
-      card.querySelectorAll('.se-tag[data-engine-id]').forEach((tag) => {
-        tag.classList.toggle('is-active', selectedEngineIds.has(tag.dataset.engineId));
-      });
     });
 
-    enginesList.querySelectorAll('.se-item-card[data-engine-id]').forEach((card) => {
-      const isChecked = selectedEngineIds.has(card.dataset.engineId);
-      card.classList.toggle('is-checked', isChecked);
-      const cb = card.querySelector('.js-engine-checkbox');
+    // Sync every engine row across all expanded groups & Not Grouped
+    document.querySelectorAll('.se-engine-row[data-engine-id], .se-engine-card[data-engine-id]').forEach((row) => {
+      const isChecked = selectedEngineIds.has(row.dataset.engineId);
+      row.classList.toggle('is-checked', isChecked);
+      const cb = row.querySelector('.js-engine-checkbox');
       if (cb) {
         cb.checked = isChecked;
       }
@@ -350,19 +385,15 @@
     const count = selectedEngineIds.size;
     if (count > 0) {
       searchCountPill.textContent = String(count);
-      searchCountPill.style.display = 'inline-block';
-      selectionSummary.textContent = `${count} search ${count === 1 ? 'engine' : 'engines'} selected`;
-      selectionSummary.classList.add('has-selection');
+      searchCountPill.style.display = 'inline-flex';
+      selectionSummary.textContent = `${count} selected`;
+      selectionBar.style.display = 'flex';
+      viewMain.classList.add('has-selection-bar');
     } else {
       searchCountPill.style.display = 'none';
-      selectionSummary.textContent = engines.length > 0
-        ? 'Tick groups or individual engines below'
-        : 'Add a search engine below to get started';
-      selectionSummary.classList.remove('has-selection');
+      selectionBar.style.display = 'none';
+      viewMain.classList.remove('has-selection-bar');
     }
-
-    btnSelectAll.style.display = engines.length > 0 && count < engines.length ? 'inline-block' : 'none';
-    btnClearSelection.style.display = count > 0 ? 'inline-block' : 'none';
   }
 
   function getGroupCheckState(group) {
@@ -377,52 +408,98 @@
     return 'partial';
   }
 
+  function formatEngineUrlHtml(urlTemplate) {
+    return escapeHtml(urlTemplate).replace(
+      /%s/g,
+      '<span class="se-token-highlight">%s</span>'
+    );
+  }
+
+  function renderEngineRowInsideGroup(engine, groupId) {
+    const isChecked = selectedEngineIds.has(engine.id);
+    const isDirect = !engine.urlTemplate.includes('%s');
+    const directIconHtml = isDirect
+      ? `<span title="Direct URL (opens without query)">${ICONS.externalLink}</span>`
+      : '';
+
+    return `
+      <div class="se-engine-row${isChecked ? ' is-checked' : ''}" data-engine-id="${escapeHtml(engine.id)}">
+        <label class="se-check-area">
+          <input type="checkbox" class="se-native-checkbox js-engine-checkbox" data-engine-id="${escapeHtml(engine.id)}" ${isChecked ? 'checked' : ''} />
+          <span class="se-checkmark se-checkmark-sm" aria-hidden="true"></span>
+          <div class="se-item-body">
+            <div class="se-item-title-row">
+              <span class="se-item-name">${escapeHtml(engine.name)}</span>
+              ${directIconHtml}
+            </div>
+            <div class="se-item-sub" title="${escapeHtml(engine.urlTemplate)}">${formatEngineUrlHtml(engine.urlTemplate)}</div>
+          </div>
+        </label>
+        <div class="se-item-actions">
+          <button type="button" class="se-icon-btn js-edit-engine" data-engine-id="${escapeHtml(engine.id)}" title="Edit engine" aria-label="Edit engine">${ICONS.edit}</button>
+          <button type="button" class="se-icon-btn js-remove-from-group" data-group-id="${escapeHtml(groupId)}" data-engine-id="${escapeHtml(engine.id)}" title="Remove from group" aria-label="Remove from group">${ICONS.removeFromGroup}</button>
+          <button type="button" class="se-icon-btn js-delete-engine" data-engine-id="${escapeHtml(engine.id)}" title="Delete engine" aria-label="Delete engine">${ICONS.trash}</button>
+        </div>
+      </div>
+    `;
+  }
+
   function renderGroups() {
     groupsCountBadge.textContent = String(groups.length);
 
     if (groups.length === 0) {
-      groupsList.innerHTML = `
-        <div class="se-empty-card">
-          No groups yet. Create a group to select multiple search engines with one checkmark.
-        </div>
-      `;
+      groupsList.innerHTML = `<div class="se-empty-line">No groups yet.</div>`;
       return;
     }
 
     const engineMap = new Map(engines.map((e) => [e.id, e]));
     const groupMap = new Map(groups.map((g) => [g.id, g]));
+
     groupsList.innerHTML = groups.map((group) => {
       const state = getGroupCheckState(group);
+      const isExpanded = expandedGroupIds.has(group.id);
       const memberEngines = (group.engineIds || []).map((id) => engineMap.get(id)).filter(Boolean);
-      const cardClass = state === 'all' ? ' is-checked' : state === 'partial' ? ' is-partial' : '';
-      const tagsHtml = memberEngines.length > 0
-        ? `<div class="se-tags-row">${memberEngines.map((eng) =>
-            `<span class="se-tag${selectedEngineIds.has(eng.id) ? ' is-active' : ''}" data-engine-id="${escapeHtml(eng.id)}">${escapeHtml(eng.name)}</span>`
-          ).join('')}</div>`
-        : `<div class="se-item-sub">No engines assigned yet — click edit to add engines</div>`;
+      const cardClasses = [
+        'se-group-card',
+        state === 'all' ? 'is-checked' : '',
+        state === 'partial' ? 'is-partial' : '',
+        isExpanded ? 'is-expanded' : '',
+      ].filter(Boolean).join(' ');
+
+      const bodyHtml = memberEngines.length > 0
+        ? memberEngines.map((eng) => renderEngineRowInsideGroup(eng, group.id)).join('')
+        : `
+          <div class="se-group-empty-row">
+            <span>No engines in this group</span>
+            <button type="button" class="se-link-btn js-edit-group" data-group-id="${escapeHtml(group.id)}">Add engines</button>
+          </div>
+        `;
 
       return `
-        <div class="se-item-card${cardClass}" data-group-id="${escapeHtml(group.id)}">
-          <label class="se-check-area">
-            <input type="checkbox" class="se-native-checkbox js-group-checkbox" data-group-id="${escapeHtml(group.id)}" ${state === 'all' ? 'checked' : ''} />
-            <span class="se-checkmark" aria-hidden="true"></span>
-            <div class="se-item-body">
-              <div class="se-item-title-row">
-                <span class="se-item-name">${escapeHtml(group.name)}</span>
-                <span class="badge">${memberEngines.length} ${memberEngines.length === 1 ? 'engine' : 'engines'}</span>
-              </div>
-              ${tagsHtml}
+        <div class="${cardClasses}" data-group-id="${escapeHtml(group.id)}">
+          <div class="se-group-header">
+            <label class="se-checkbox-hit" title="Select group">
+              <input type="checkbox" class="se-native-checkbox js-group-checkbox" data-group-id="${escapeHtml(group.id)}" ${state === 'all' ? 'checked' : ''} />
+              <span class="se-checkmark" aria-hidden="true"></span>
+            </label>
+            <button type="button" class="se-group-toggle js-toggle-group" data-group-id="${escapeHtml(group.id)}" aria-expanded="${isExpanded ? 'true' : 'false'}">
+              ${ICONS.chevronRight}
+              <span class="se-item-name">${escapeHtml(group.name)}</span>
+              <span class="se-group-count">${memberEngines.length}</span>
+            </button>
+            <div class="se-item-actions">
+              <button type="button" class="se-icon-btn js-edit-group" data-group-id="${escapeHtml(group.id)}" title="Edit group" aria-label="Edit group">${ICONS.edit}</button>
+              <button type="button" class="se-icon-btn js-delete-group" data-group-id="${escapeHtml(group.id)}" title="Delete group" aria-label="Delete group">${ICONS.trash}</button>
             </div>
-          </label>
-          <div class="se-item-actions">
-            <button type="button" class="se-icon-btn js-edit-group" data-group-id="${escapeHtml(group.id)}" title="Edit group" aria-label="Edit group">✏️</button>
-            <button type="button" class="se-icon-btn danger js-delete-group" data-group-id="${escapeHtml(group.id)}" title="Delete group" aria-label="Delete group">🗑️</button>
+          </div>
+          <div class="se-group-body">
+            ${bodyHtml}
           </div>
         </div>
       `;
     }).join('');
 
-    // Apply indeterminate state & attach listeners
+    // Group checkboxes (apply indeterminate state & listeners)
     groupsList.querySelectorAll('.js-group-checkbox').forEach((cb) => {
       const group = groupMap.get(cb.dataset.groupId);
       if (!group) return;
@@ -433,7 +510,7 @@
         if (ids.length === 0) {
           cb.checked = false;
           cb.indeterminate = false;
-          showToast(`Group "${group.name}" has no search engines assigned yet`);
+          showToast(`Group "${group.name}" has no engines yet`);
           return;
         }
         const currentState = getGroupCheckState(group);
@@ -447,6 +524,25 @@
       });
     });
 
+    // Collapsible group toggles
+    groupsList.querySelectorAll('.js-toggle-group').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const gid = btn.dataset.groupId;
+        const card = btn.closest('.se-group-card');
+        if (!card) return;
+        const willExpand = !expandedGroupIds.has(gid);
+        if (willExpand) {
+          expandedGroupIds.add(gid);
+        } else {
+          expandedGroupIds.delete(gid);
+        }
+        card.classList.toggle('is-expanded', willExpand);
+        btn.setAttribute('aria-expanded', willExpand ? 'true' : 'false');
+        persistExpanded();
+      });
+    });
+
+    // Group edit / delete
     groupsList.querySelectorAll('.js-edit-group').forEach((btn) => {
       btn.addEventListener('click', () => {
         const group = groupMap.get(btn.dataset.groupId);
@@ -460,69 +556,75 @@
         if (group) deleteGroup(group);
       });
     });
+
+    // Nested engine checkboxes & actions inside expanded groups
+    bindEngineInteractions(groupsList, engineMap, groupMap);
   }
 
-  function renderEngines() {
-    enginesCountBadge.textContent = String(engines.length);
+  function renderUngrouped() {
+    const groupedEngineIds = new Set();
+    for (const g of groups) {
+      for (const id of (g.engineIds || [])) {
+        groupedEngineIds.add(id);
+      }
+    }
+
+    const ungrouped = engines.filter((e) => !groupedEngineIds.has(e.id));
+    ungroupedCountBadge.textContent = String(ungrouped.length);
 
     if (engines.length === 0) {
-      enginesList.innerHTML = `
-        <div class="se-empty-card">
-          <div>No custom search engines yet. Add one with <strong>%s</strong> as the query placeholder:</div>
+      ungroupedList.innerHTML = `
+        <div class="se-empty-line">
+          <div>No search engines yet. Add a URL (use <strong>%s</strong> for queries, or omit it to open directly):</div>
           <code>https://en.wikipedia.org/w/index.php?search=%s</code>
         </div>
       `;
       return;
     }
 
-    const engineMap = new Map(engines.map((e) => [e.id, e]));
-    const groupsByEngineId = new Map();
-    for (const g of groups) {
-      for (const engId of (g.engineIds || [])) {
-        let list = groupsByEngineId.get(engId);
-        if (!list) {
-          list = [];
-          groupsByEngineId.set(engId, list);
-        }
-        list.push(g);
-      }
+    if (ungrouped.length === 0) {
+      ungroupedList.innerHTML = `<div class="se-empty-line">All engines are assigned to groups.</div>`;
+      return;
     }
 
-    enginesList.innerHTML = engines.map((engine) => {
+    const engineMap = new Map(engines.map((e) => [e.id, e]));
+    const groupMap = new Map(groups.map((g) => [g.id, g]));
+
+    ungroupedList.innerHTML = ungrouped.map((engine) => {
       const isChecked = selectedEngineIds.has(engine.id);
-      const memberOfGroups = groupsByEngineId.get(engine.id) || [];
-      const highlightedUrl = escapeHtml(engine.urlTemplate).replace(
-        /%s/g,
-        '<span class="se-token-highlight">%s</span>'
-      );
-      const groupTags = memberOfGroups.length > 0
-        ? `<div class="se-tags-row">${memberOfGroups.map((g) =>
-            `<span class="se-tag">${escapeHtml(g.name)}</span>`
-          ).join('')}</div>`
+      const isDirect = !engine.urlTemplate.includes('%s');
+      const directIconHtml = isDirect
+        ? `<span title="Direct URL (opens without query)">${ICONS.externalLink}</span>`
         : '';
 
       return `
-        <div class="se-item-card${isChecked ? ' is-checked' : ''}" data-engine-id="${escapeHtml(engine.id)}">
-          <label class="se-check-area">
-            <input type="checkbox" class="se-native-checkbox js-engine-checkbox" data-engine-id="${escapeHtml(engine.id)}" ${isChecked ? 'checked' : ''} />
-            <span class="se-checkmark" aria-hidden="true"></span>
-            <div class="se-item-body">
-              <div class="se-item-title-row">
-                <span class="se-item-name">${escapeHtml(engine.name)}</span>
+        <div class="se-engine-card${isChecked ? ' is-checked' : ''}" data-engine-id="${escapeHtml(engine.id)}">
+          <div class="se-engine-card-row">
+            <label class="se-check-area">
+              <input type="checkbox" class="se-native-checkbox js-engine-checkbox" data-engine-id="${escapeHtml(engine.id)}" ${isChecked ? 'checked' : ''} />
+              <span class="se-checkmark" aria-hidden="true"></span>
+              <div class="se-item-body">
+                <div class="se-item-title-row">
+                  <span class="se-item-name">${escapeHtml(engine.name)}</span>
+                  ${directIconHtml}
+                </div>
+                <div class="se-item-sub" title="${escapeHtml(engine.urlTemplate)}">${formatEngineUrlHtml(engine.urlTemplate)}</div>
               </div>
-              <div class="se-item-sub" title="${escapeHtml(engine.urlTemplate)}">${highlightedUrl}</div>
-              ${groupTags}
+            </label>
+            <div class="se-item-actions">
+              <button type="button" class="se-icon-btn js-edit-engine" data-engine-id="${escapeHtml(engine.id)}" title="Edit engine" aria-label="Edit engine">${ICONS.edit}</button>
+              <button type="button" class="se-icon-btn js-delete-engine" data-engine-id="${escapeHtml(engine.id)}" title="Delete engine" aria-label="Delete engine">${ICONS.trash}</button>
             </div>
-          </label>
-          <div class="se-item-actions">
-            <button type="button" class="se-icon-btn js-edit-engine" data-engine-id="${escapeHtml(engine.id)}" title="Edit search engine" aria-label="Edit search engine">✏️</button>
-            <button type="button" class="se-icon-btn danger js-delete-engine" data-engine-id="${escapeHtml(engine.id)}" title="Delete search engine" aria-label="Delete search engine">🗑️</button>
           </div>
         </div>
       `;
     }).join('');
 
-    enginesList.querySelectorAll('.js-engine-checkbox').forEach((cb) => {
+    bindEngineInteractions(ungroupedList, engineMap, groupMap);
+  }
+
+  function bindEngineInteractions(container, engineMap, groupMap) {
+    container.querySelectorAll('.js-engine-checkbox').forEach((cb) => {
       cb.addEventListener('change', () => {
         const id = cb.dataset.engineId;
         if (cb.checked) {
@@ -535,14 +637,22 @@
       });
     });
 
-    enginesList.querySelectorAll('.js-edit-engine').forEach((btn) => {
+    container.querySelectorAll('.js-edit-engine').forEach((btn) => {
       btn.addEventListener('click', () => {
         const engine = engineMap.get(btn.dataset.engineId);
         if (engine) openEngineModal(engine);
       });
     });
 
-    enginesList.querySelectorAll('.js-delete-engine').forEach((btn) => {
+    container.querySelectorAll('.js-remove-from-group').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const group = groupMap.get(btn.dataset.groupId);
+        const engine = engineMap.get(btn.dataset.engineId);
+        if (group && engine) removeEngineFromGroup(group, engine);
+      });
+    });
+
+    container.querySelectorAll('.js-delete-engine').forEach((btn) => {
       btn.addEventListener('click', () => {
         const engine = engineMap.get(btn.dataset.engineId);
         if (engine) deleteEngine(engine);
@@ -550,8 +660,26 @@
     });
   }
 
+  async function removeEngineFromGroup(group, engine) {
+    try {
+      const nextEngineIds = (group.engineIds || []).filter((id) => id !== engine.id);
+      const res = await api('/api/search-engines/group/update', {
+        method: 'POST',
+        body: JSON.stringify({ id: group.id, name: group.name, engineIds: nextEngineIds }),
+      });
+      engines = res.engines || [];
+      groups = res.groups || [];
+      pruneState();
+      renderAll();
+      showToast(`Removed "${engine.name}" from "${group.name}"`);
+    } catch (err) {
+      showToast(`Failed to update group: ${err.message}`);
+    }
+  }
+
   // ── Search Execution (Open Tabs + Close /search_engines Tab) ──────────────
   function buildSearchUrl(template, query) {
+    if (!template.includes('%s')) return template;
     const encoded = encodeURIComponent(query);
     return template.replace(/%s/g, encoded);
   }
@@ -564,12 +692,6 @@
     searchQueryInput.value = '';
     btnClearQuery.style.display = 'none';
     searchQueryInput.focus();
-  });
-
-  btnSelectAll.addEventListener('click', () => {
-    for (const eng of engines) selectedEngineIds.add(eng.id);
-    persistSelection();
-    syncSelectionUI();
   });
 
   btnClearSelection.addEventListener('click', () => {
@@ -586,16 +708,17 @@
     e.preventDefault();
     popupBlockedBanner.style.display = 'none';
 
-    const query = searchQueryInput.value.trim();
-    if (!query) {
-      showToast('Enter a search query first');
-      searchQueryInput.focus();
+    const targets = engines.filter((eng) => selectedEngineIds.has(eng.id));
+    if (targets.length === 0) {
+      showToast('Select at least one engine or group');
       return;
     }
 
-    const targets = engines.filter((eng) => selectedEngineIds.has(eng.id));
-    if (targets.length === 0) {
-      showToast('Select at least one search engine or group');
+    const query = searchQueryInput.value.trim();
+    const needsQuery = targets.some((eng) => eng.urlTemplate.includes('%s'));
+    if (!query && needsQuery) {
+      showToast('Enter a search query');
+      searchQueryInput.focus();
       return;
     }
 
@@ -605,11 +728,6 @@
     }));
 
     // Must open tabs synchronously inside the user gesture to minimize popup blocking.
-    // If this tab was opened by a script (window.opener != null), open ALL tabs via
-    // window.open() and call window.close().
-    // If this tab was opened directly by the user (bookmark / address bar), browsers block
-    // window.close(), so we open items[0..n-2] in new tabs and replace this tab with the last
-    // search URL — yielding N search tabs total and no leftover /search_engines tab.
     const canSelfClose = Boolean(window.opener);
     const tabsToOpen = canSelfClose ? items : items.slice(0, -1);
     const blocked = [];
@@ -624,7 +742,6 @@
     }
 
     if (blocked.length > 0) {
-      // Include the remaining last item as well if we hadn't navigated yet
       const remaining = canSelfClose ? blocked : [...blocked, items[items.length - 1]];
       showPopupBlockedFallback(remaining);
       return;
@@ -632,10 +749,9 @@
 
     if (canSelfClose) {
       try { window.close(); } catch (_) {}
-      // Fallback in case browser still blocks closing
       setTimeout(() => {
         if (!window.closed) {
-          showToast(`Opened ${items.length} search ${items.length === 1 ? 'tab' : 'tabs'}. You can close this tab now.`);
+          showToast(`Opened ${items.length} ${items.length === 1 ? 'tab' : 'tabs'}. You can close this tab now.`);
         }
       }, 300);
     } else {
@@ -648,10 +764,12 @@
     popupBlockedTitle.textContent = `Pop-up blocker blocked ${items.length} ${items.length === 1 ? 'tab' : 'tabs'}`;
     popupBlockedLinks.innerHTML = items.map((item) => `
       <a class="se-popup-link-pill" href="${escapeHtml(item.url)}" target="_blank" rel="noopener noreferrer">
-        <span>↗ ${escapeHtml(item.name)}</span>
+        ${ICONS.externalLink}
+        <span>${escapeHtml(item.name)}</span>
       </a>
     `).join('');
     popupBlockedBanner.style.display = 'block';
+    window.scrollTo({ top: 0, behavior: 'smooth' });
     showToast('Browser blocked pop-up tabs — allow pop-ups for this site');
   }
 
@@ -681,13 +799,19 @@
   // ── Engine CRUD Modal ─────────────────────────────────────────────────────
   function updateEngineUrlPreview() {
     const raw = engineUrlInput.value.trim();
-    if (raw && raw.includes('%s')) {
-      const sample = searchQueryInput.value.trim() || 'example query';
-      engineUrlPreviewText.textContent = buildSearchUrl(raw, sample);
-      engineUrlPreviewWrap.style.display = 'flex';
-    } else {
+    if (!raw || !/^https?:\/\//i.test(raw)) {
       engineUrlPreviewWrap.style.display = 'none';
+      return;
     }
+    if (raw.includes('%s')) {
+      const sample = searchQueryInput.value.trim() || 'example query';
+      engineUrlPreviewLabel.textContent = 'Search URL Preview';
+      engineUrlPreviewText.textContent = buildSearchUrl(raw, sample);
+    } else {
+      engineUrlPreviewLabel.textContent = 'Direct URL (no query needed)';
+      engineUrlPreviewText.textContent = raw;
+    }
+    engineUrlPreviewWrap.style.display = 'flex';
   }
 
   engineUrlInput.addEventListener('input', updateEngineUrlPreview);
@@ -695,12 +819,12 @@
   function openEngineModal(engine = null) {
     engineFormError.style.display = 'none';
     if (engine) {
-      modalEngineTitle.textContent = 'Edit Search Engine';
+      modalEngineTitle.textContent = 'Edit Engine';
       engineEditId.value = engine.id;
       engineNameInput.value = engine.name;
       engineUrlInput.value = engine.urlTemplate;
     } else {
-      modalEngineTitle.textContent = 'Add Search Engine';
+      modalEngineTitle.textContent = 'Add Engine';
       engineEditId.value = '';
       engineNameInput.value = '';
       engineUrlInput.value = '';
@@ -714,8 +838,8 @@
         return `
           <label class="se-checklist-option">
             <input type="checkbox" class="se-native-checkbox js-engine-group-pick" value="${escapeHtml(g.id)}" ${checked ? 'checked' : ''} />
-            <span class="se-checkmark" aria-hidden="true"></span>
-            <span>${escapeHtml(g.name)}</span>
+            <span class="se-checkmark se-checkmark-sm" aria-hidden="true"></span>
+            <span class="se-checklist-option-main">${escapeHtml(g.name)}</span>
           </label>
         `;
       }).join('');
@@ -729,6 +853,14 @@
   }
 
   btnAddEngine.addEventListener('click', () => openEngineModal(null));
+
+  btnEnginePickAll.addEventListener('click', () => {
+    engineGroupsPicker.querySelectorAll('.js-engine-group-pick').forEach((cb) => { cb.checked = true; });
+  });
+
+  btnEnginePickNone.addEventListener('click', () => {
+    engineGroupsPicker.querySelectorAll('.js-engine-group-pick').forEach((cb) => { cb.checked = false; });
+  });
 
   formEngine.addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -759,10 +891,10 @@
 
       engines = res.engines || [];
       groups = res.groups || [];
-      pruneSelection();
+      pruneState();
       renderAll();
       closeModal('modal-engine');
-      showToast(id ? 'Search engine updated' : 'Search engine added');
+      showToast(id ? 'Engine updated' : 'Engine added');
     } catch (err) {
       engineFormError.textContent = err.message;
       engineFormError.style.display = 'block';
@@ -774,7 +906,7 @@
   });
 
   async function deleteEngine(engine) {
-    if (!confirm(`Delete search engine "${engine.name}"?`)) return;
+    if (!confirm(`Delete "${engine.name}"?`)) return;
     try {
       const res = await api('/api/search-engines/engine/delete', {
         method: 'POST',
@@ -784,6 +916,7 @@
       groups = res.groups || [];
       selectedEngineIds.delete(engine.id);
       persistSelection();
+      pruneState();
       renderAll();
       showToast(`Deleted "${engine.name}"`);
     } catch (err) {
@@ -805,16 +938,31 @@
     }
 
     if (engines.length === 0) {
-      groupEnginesPicker.innerHTML = `<div class="se-checklist-empty">No search engines created yet. You can add engines later and assign them to this group.</div>`;
+      groupEnginesPicker.innerHTML = `<div class="se-checklist-empty">No engines yet. Add engines first or assign them later.</div>`;
     } else {
       const memberSet = new Set(group ? (group.engineIds || []) : []);
-      groupEnginesPicker.innerHTML = engines.map((eng) => `
-        <label class="se-checklist-option">
-          <input type="checkbox" class="se-native-checkbox js-group-engine-pick" value="${escapeHtml(eng.id)}" ${memberSet.has(eng.id) ? 'checked' : ''} />
-          <span class="se-checkmark" aria-hidden="true"></span>
-          <span>${escapeHtml(eng.name)}</span>
-        </label>
-      `).join('');
+      const otherGroupCounts = new Map();
+      for (const g of groups) {
+        if (group && g.id === group.id) continue;
+        for (const eid of (g.engineIds || [])) {
+          otherGroupCounts.set(eid, (otherGroupCounts.get(eid) || 0) + 1);
+        }
+      }
+
+      groupEnginesPicker.innerHTML = engines.map((eng) => {
+        const others = otherGroupCounts.get(eng.id) || 0;
+        const metaHtml = others > 0
+          ? `<span class="se-checklist-option-meta">+${others} ${others === 1 ? 'group' : 'groups'}</span>`
+          : '';
+        return `
+          <label class="se-checklist-option">
+            <input type="checkbox" class="se-native-checkbox js-group-engine-pick" value="${escapeHtml(eng.id)}" ${memberSet.has(eng.id) ? 'checked' : ''} />
+            <span class="se-checkmark se-checkmark-sm" aria-hidden="true"></span>
+            <span class="se-checklist-option-main">${escapeHtml(eng.name)}</span>
+            ${metaHtml}
+          </label>
+        `;
+      }).join('');
     }
 
     modalGroup.style.display = 'flex';
@@ -857,7 +1005,7 @@
 
       engines = res.engines || [];
       groups = res.groups || [];
-      pruneSelection();
+      pruneState();
       renderAll();
       closeModal('modal-group');
       showToast(id ? 'Group updated' : 'Group created');
@@ -872,7 +1020,7 @@
   });
 
   async function deleteGroup(group) {
-    if (!confirm(`Delete group "${group.name}"? (Search engines in it will not be deleted.)`)) return;
+    if (!confirm(`Delete group "${group.name}"? (Engines inside will move to Not Grouped if not in another group.)`)) return;
     try {
       const res = await api('/api/search-engines/group/delete', {
         method: 'POST',
@@ -880,6 +1028,9 @@
       });
       engines = res.engines || [];
       groups = res.groups || [];
+      expandedGroupIds.delete(group.id);
+      persistExpanded();
+      pruneState();
       renderAll();
       showToast(`Deleted group "${group.name}"`);
     } catch (err) {
