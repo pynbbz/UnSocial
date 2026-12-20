@@ -22,6 +22,7 @@ const DEFAULT_PROVIDER = 'cloudflare';
 
 let activeProviderId = DEFAULT_PROVIDER;
 let externalStatusCallback = null;
+let providerSwitchPromise = Promise.resolve();
 
 function getProviderId(store) {
   if (store) {
@@ -44,34 +45,37 @@ function getAvailableProviders() {
 }
 
 /**
- * Switch providers. Stops the previous one first so we never leave two
- * tunnels running.
+ * Switch providers. Serialized so rapid toggles cannot race, and stops the
+ * previous provider first so two tunnels are never left running.
  */
-async function setProvider(store, newId) {
-  if (!PROVIDERS[newId]) throw new Error(`Unknown tunnel provider: ${newId}`);
-  const currentId = getProviderId(store);
-  if (currentId === newId) {
-    return { provider: currentId, changed: false };
+function setProvider(store, newId) {
+  if (!PROVIDERS[newId]) {
+    return Promise.reject(new Error(`Unknown tunnel provider: ${newId}`));
   }
 
-  try {
-    await PROVIDERS[currentId].stopTunnel();
-  } catch (_) {}
-  try {
-    PROVIDERS[currentId].killOrphaned?.();
-  } catch (_) {}
+  const run = async () => {
+    const currentId = getProviderId(store);
+    if (currentId === newId) {
+      return { provider: currentId, changed: false };
+    }
 
-  activeProviderId = newId;
-  store.set('tunnelProvider', newId);
+    try {
+      await PROVIDERS[currentId].stopTunnel();
+    } catch (err) {
+      console.error(`[Tunnel] Failed to stop ${currentId} while switching:`, err.message);
+    }
+    try {
+      PROVIDERS[currentId].killOrphaned?.();
+    } catch (_) {}
 
-  // Re-wire the status callback onto the new provider.
-  if (externalStatusCallback) {
-    PROVIDERS[newId].onStatusChange((data) =>
-      externalStatusCallback({ ...data, provider: newId })
-    );
-  }
+    activeProviderId = newId;
+    if (store) store.set('tunnelProvider', newId);
 
-  return { provider: newId, changed: true };
+    return { provider: newId, changed: true };
+  };
+
+  providerSwitchPromise = providerSwitchPromise.then(run, run);
+  return providerSwitchPromise;
 }
 
 // ── Provider API passthrough ────────────────────────────────────────────────
@@ -86,10 +90,6 @@ function checkAuthenticated(store) {
 
 function checkSetup(store) {
   return getProvider(store).checkSetup(store);
-}
-
-function runSetupCommand(store, args) {
-  return getProvider(store).runSetupCommand(args);
 }
 
 function runWizardStep(store, step) {
@@ -113,17 +113,23 @@ function getPublicUrl(store) {
 }
 
 async function getTunnelState(store) {
-  const state = await getProvider(store).getTunnelState(store);
-  return { ...state, provider: getProviderId(store) };
+  const id = getProviderId(store);
+  const provider = PROVIDERS[id] || PROVIDERS[DEFAULT_PROVIDER];
+  const state = await provider.getTunnelState(store);
+  return { ...state, provider: id };
 }
 
 /**
- * Register a single status callback that fires for whichever provider is
- * active (including after a provider switch).
+ * Register a single status callback that only forwards events from whichever
+ * provider is currently active.
  */
 function onTunnelStatusChange(cb) {
   externalStatusCallback = cb;
-  const notify = (id) => (data) => cb({ ...data, provider: id });
+  const notify = (id) => (data) => {
+    if (id === activeProviderId && externalStatusCallback) {
+      externalStatusCallback({ ...data, provider: id });
+    }
+  };
   for (const [id, provider] of Object.entries(PROVIDERS)) {
     provider.onStatusChange(notify(id));
   }
@@ -135,17 +141,13 @@ module.exports = {
   getAvailableProviders,
   setProvider,
 
-  // Provider-agnostic API (unchanged signatures where possible)
+  // Provider-agnostic API
   checkInstalled,
-  checkCloudflaredInstalled: checkInstalled, // legacy alias
   checkAuthenticated,
-  checkTunnelSetup: checkSetup, // legacy alias
   checkSetup,
-  runSetupCommand,
   runWizardStep,
   startTunnel,
   stopTunnel,
-  killOrphanedCloudflared: killOrphaned, // legacy alias
   killOrphaned,
   getPublicUrl,
   getTunnelState,

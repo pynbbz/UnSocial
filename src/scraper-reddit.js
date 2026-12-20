@@ -11,7 +11,7 @@ const { getRealisticUserAgent } = require('./user-agent');
  * - User posts (/user/name/submitted/ or /u/name/)
  * - Special feeds (/r/all, /r/popular)
  */
-async function scrapeReddit(targetUrl, _cookieString) {
+async function scrapeReddit(targetUrl) {
   if (!targetUrl || typeof targetUrl !== 'string') {
     throw new Error('Valid Reddit target URL is required');
   }
@@ -22,9 +22,6 @@ async function scrapeReddit(targetUrl, _cookieString) {
   }
   // Strip .rss extension if present
   targetUrl = targetUrl.replace(/\.rss(?=[?#]|$)/i, '');
-  if (targetUrl.endsWith('/.rss')) {
-    targetUrl = targetUrl.replace(/\/\.rss$/, '/');
-  }
 
   const hidden = new BrowserWindow({
     width: 1280,
@@ -37,10 +34,8 @@ async function scrapeReddit(targetUrl, _cookieString) {
     },
   });
 
-  // Use a realistic user agent
-  const chromeUA = getRealisticUserAgent();
-  hidden.webContents.session.setUserAgent(chromeUA);
-  hidden.webContents.setUserAgent(chromeUA);
+  // Use a realistic user agent on this window only
+  hidden.webContents.setUserAgent(getRealisticUserAgent());
 
   try {
     const result = await loadAndExtract(hidden, targetUrl);
@@ -52,12 +47,23 @@ async function scrapeReddit(targetUrl, _cookieString) {
 
 function loadAndExtract(win, targetUrl) {
   return new Promise((resolve, reject) => {
+    let handled = false;
+    let settled = false;
+    const finish = (err, value) => {
+      if (settled) return;
+      settled = true;
+      handled = true;
+      clearTimeout(timeout);
+      if (err) reject(err);
+      else resolve(value);
+    };
+
     const timeout = setTimeout(() => {
-      reject(new Error(`Timed out loading Reddit URL: ${targetUrl}`));
+      finish(new Error(`Timed out loading Reddit URL: ${targetUrl}`));
     }, 40000);
 
-    let handled = false;
     win.webContents.on('did-finish-load', async () => {
+      if (win.isDestroyed()) return;
       const curUrl = win.webContents.getURL();
       if (!curUrl || curUrl === 'about:blank') return;
       if (handled) return;
@@ -65,6 +71,7 @@ function loadAndExtract(win, targetUrl) {
 
       // Allow SPA hydration & initial post rendering
       await sleep(3500);
+      if (settled || win.isDestroyed()) return;
 
       try {
         // Optional quick scroll down to trigger initial lazy load of posts
@@ -72,6 +79,7 @@ function loadAndExtract(win, targetUrl) {
           try { window.scrollBy(0, 800); } catch (_) {}
         `);
         await sleep(1000);
+        if (settled || win.isDestroyed()) return;
 
         const data = await win.webContents.executeJavaScript(`
           (function() {
@@ -85,10 +93,15 @@ function loadAndExtract(win, targetUrl) {
                 if (tag === 'SHREDDIT-AD-POST' || tag === 'SHREDDIT-AD' || tag === 'SHREDDIT-PROMOTED-POST') {
                   return true;
                 }
-                if (el.hasAttribute('promoted') || el.hasAttribute('is-promoted') || el.getAttribute('is-promoted') === 'true') {
+                var isPromotedAttr = el.getAttribute('is-promoted');
+                if (el.hasAttribute('promoted') && el.getAttribute('promoted') !== 'false') {
                   return true;
                 }
-                if (el.hasAttribute('data-promoted') || el.getAttribute('data-promoted') === 'true') {
+                if (isPromotedAttr !== null && isPromotedAttr !== 'false') {
+                  return true;
+                }
+                var dataPromotedAttr = el.getAttribute('data-promoted');
+                if (dataPromotedAttr !== null && dataPromotedAttr !== 'false') {
                   return true;
                 }
                 if (el.classList && (el.classList.contains('promotedlink') || el.classList.contains('promoted'))) {
@@ -116,12 +129,6 @@ function loadAndExtract(win, targetUrl) {
                 }
                 return false;
               }
-
-              // ── 0. Remove Reddit Sponsored / Promoted Ad Elements ──
-              var adElements = document.querySelectorAll('shreddit-ad-post, shreddit-ad, shreddit-promoted-post, .promotedlink, [data-promoted="true"], [data-adclicklocation], [data-ad-click-location], [data-adclicktracker]');
-              adElements.forEach(function(ad) {
-                try { ad.remove(); } catch (_) {}
-              });
 
               // ── 1. Shreddit Posts (Modern Subreddit & User Pages) ──
               var shredditPosts = document.querySelectorAll('shreddit-post');
@@ -152,7 +159,7 @@ function loadAndExtract(win, targetUrl) {
 
                     var permalink = p.getAttribute('permalink') || '';
                     if (permalink && !permalink.startsWith('http')) {
-                      permalink = 'https://www.reddit.com' + permalink;
+                      permalink = 'https://www.reddit.com' + (permalink.startsWith('/') ? '' : '/') + permalink;
                     }
 
                     var author = p.getAttribute('author') || '';
@@ -183,6 +190,7 @@ function loadAndExtract(win, targetUrl) {
                       likes: score,
                       comments: commentCount,
                       timestamp: createdTimestamp || new Date().toISOString(),
+                      timestampEstimated: !createdTimestamp,
                       permalink: permalink,
                       contentHref: contentHref,
                       imageUrl: imageUrl,
@@ -197,7 +205,7 @@ function loadAndExtract(win, targetUrl) {
                 var commentLinks = document.querySelectorAll('a[href*="/comments/"]');
                 commentLinks.forEach(function(a) {
                   try {
-                    if (a.closest('shreddit-ad-post, shreddit-ad, shreddit-promoted-post, .promotedlink, [data-promoted], [data-adclicklocation], [data-ad-click-location], [data-adclicktracker], [data-testid*="promoted"]')) {
+                    if (a.closest('shreddit-ad-post, shreddit-ad, shreddit-promoted-post, .promotedlink, [data-promoted="true"], [data-adclicklocation], [data-ad-click-location], [data-adclicktracker], [data-testid*="promoted"]')) {
                       return;
                     }
 
@@ -206,9 +214,8 @@ function loadAndExtract(win, targetUrl) {
                     if (!m) return;
                     var postId = m[1];
                     if (seenIds.has(postId)) return;
-                    seenIds.add(postId);
 
-                    var fullHref = href.startsWith('http') ? href : 'https://www.reddit.com' + href;
+                    var fullHref = href.startsWith('http') ? href : 'https://www.reddit.com' + (href.startsWith('/') ? '' : '/') + href;
                     var title = a.innerText.trim();
 
                     // Find enclosing article/card if possible
@@ -219,9 +226,15 @@ function loadAndExtract(win, targetUrl) {
                       if (heading) title = heading.innerText.trim();
                     }
                     if (!title) return;
+                    seenIds.add(postId);
 
                     var timeEl = article ? article.querySelector('time, faceplate-timeago') : null;
-                    var timestamp = timeEl ? (timeEl.getAttribute('datetime') || timeEl.getAttribute('ts')) : null;
+                    var rawTs = timeEl ? (timeEl.getAttribute('datetime') || timeEl.getAttribute('ts')) : null;
+                    var timestamp = null;
+                    if (rawTs) {
+                      var parsedMs = new Date(rawTs).getTime();
+                      if (!isNaN(parsedMs)) timestamp = new Date(parsedMs).toISOString();
+                    }
 
                     var authorEl = article ? article.querySelector('a[href*="/user/"], a[href*="/u/"]') : null;
                     var author = authorEl ? authorEl.innerText.replace(/^u\\//, '').trim() : '';
@@ -248,6 +261,7 @@ function loadAndExtract(win, targetUrl) {
                       likes: score,
                       comments: comments,
                       timestamp: timestamp || new Date().toISOString(),
+                      timestampEstimated: !timestamp,
                       permalink: fullHref,
                       contentHref: fullHref,
                       imageUrl: imageUrl,
@@ -289,10 +303,8 @@ function loadAndExtract(win, targetUrl) {
           })()
         `);
 
-        clearTimeout(timeout);
-
         if (data.error) {
-          reject(new Error(`Reddit scraping error: ${data.error}`));
+          finish(new Error(`Reddit scraping error: ${data.error}`));
           return;
         }
 
@@ -306,34 +318,31 @@ function loadAndExtract(win, targetUrl) {
           posts: data.posts,
         };
 
-        resolve(result);
+        finish(null, result);
       } catch (err) {
-        clearTimeout(timeout);
-        reject(err);
+        finish(err);
       }
     });
 
     win.webContents.on('did-fail-load', (_e, errorCode, errorDescription, _validatedURL, isMainFrame) => {
-      // Ignore ERR_ABORTED (-3) and ERR_FAILED (-2) as they happen on redirects and intermediate frames
-      if (errorCode === -3 || errorCode === -2 || errorCode === 'ERR_ABORTED' || errorCode === 'ERR_FAILED' || isMainFrame === false) return;
+      // Ignore subframes and non-critical navigation codes
+      if (isMainFrame === false) return;
+      if (errorCode === -3 || errorCode === -2 || errorCode === -30 || errorCode === 'ERR_ABORTED' || errorCode === 'ERR_FAILED' || errorCode === 'ERR_BLOCKED_BY_CSP') return;
       if (handled) return;
-      handled = true;
-      clearTimeout(timeout);
-      reject(new Error(`Failed to load Reddit page: ${errorDescription} (${errorCode})`));
+      finish(new Error(`Failed to load Reddit page: ${errorDescription} (${errorCode})`));
     });
 
     win.loadURL(targetUrl).catch((err) => {
-      // Ignore ERR_ABORTED (-3) and ERR_FAILED (-2): Chromium cancels/fails the initial navigation request when redirects occur
       if (err && (
         err.code === 'ERR_ABORTED' || err.message?.includes('ERR_ABORTED') || err.errno === -3 ||
-        err.code === 'ERR_FAILED' || err.message?.includes('ERR_FAILED') || err.errno === -2
+        err.code === 'ERR_FAILED' || err.message?.includes('ERR_FAILED') || err.errno === -2 ||
+        err.code === 'ERR_BLOCKED_BY_CSP' || err.errno === -30
       )) {
         return;
       }
-      if (handled) return;
-      handled = true;
-      clearTimeout(timeout);
-      reject(err);
+      if (!handled) {
+        finish(err);
+      }
     });
   });
 }

@@ -10,9 +10,18 @@ const {
   scrollRemoteWizard,
   confirmRemoteWizard,
   cancelRemoteWizard,
+  closeAllRemoteWizards,
 } = require('./remote-custom-wizard');
 
 let server = null;
+
+// Constant-time string comparison via fixed-length SHA-256 digests
+function safeEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const hashA = crypto.createHash('sha256').update(a).digest();
+  const hashB = crypto.createHash('sha256').update(b).digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
 
 function getOrCreateSessionSecret(store) {
   let secret = store.get('remoteSessionSecret');
@@ -23,14 +32,23 @@ function getOrCreateSessionSecret(store) {
   return secret;
 }
 
+// Memoize credential version digest keyed on (secret, user, pass)
+let _credVerCacheKey = '';
+let _credVerCacheVal = '';
 function getCredentialVersion(store, secret) {
   const user = store.get('remoteUsername') || 'admin';
   const pass = store.get('remotePassword') || '';
-  return crypto
+  const key = `${secret}\0${user}\0${pass}`;
+  if (key === _credVerCacheKey && _credVerCacheVal) {
+    return _credVerCacheVal;
+  }
+  _credVerCacheKey = key;
+  _credVerCacheVal = crypto
     .createHmac('sha256', secret)
     .update(`${user}:${pass}`)
     .digest('base64url')
     .slice(0, 16);
+  return _credVerCacheVal;
 }
 
 function createSessionToken(store, secret, username, rememberMe = false) {
@@ -66,8 +84,8 @@ function verifySessionToken(store, secret, token) {
   }
   try {
     const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
-    if (data.exp && data.exp < Date.now()) return null;
-    if (data.pv && data.pv !== getCredentialVersion(store, secret)) return null;
+    if (typeof data.exp !== 'number' || data.exp < Date.now()) return null;
+    if (typeof data.pv !== 'string' || data.pv !== getCredentialVersion(store, secret)) return null;
     return data;
   } catch {
     return null;
@@ -76,15 +94,55 @@ function verifySessionToken(store, secret, token) {
 
 function parseCookies(header) {
   const list = {};
-  if (!header) return list;
+  if (!header || typeof header !== 'string') return list;
   header.split(';').forEach((cookie) => {
-    let [name, ...rest] = cookie.split('=');
-    name = name?.trim();
+    const eqIdx = cookie.indexOf('=');
+    if (eqIdx === -1) return;
+    const name = cookie.slice(0, eqIdx).trim();
     if (!name) return;
-    const value = rest.join('=').trim();
-    list[name] = decodeURIComponent(value);
+    const rawVal = cookie.slice(eqIdx + 1).trim();
+    try {
+      list[name] = decodeURIComponent(rawVal);
+    } catch {
+      list[name] = rawVal;
+    }
   });
   return list;
+}
+
+function isRequestHttps(req) {
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  return Boolean(req.secure || proto === 'https');
+}
+
+function isValidFeedToken(req, expectedToken) {
+  if (!expectedToken) return true;
+  const queryToken = typeof req.query.token === 'string' ? req.query.token : null;
+  const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
+  const headerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : null;
+  return (queryToken !== null && safeEqual(queryToken, expectedToken))
+    || (headerToken !== null && safeEqual(headerToken, expectedToken));
+}
+
+function buildFeedUrls(feedBase, key, token) {
+  const encodedKey = encodeURIComponent(String(key || ''));
+  const encodedToken = token ? encodeURIComponent(token) : '';
+  const tokenSuffix = encodedToken ? `?token=${encodedToken}` : '';
+  const atomTokenSuffix = encodedToken ? `&token=${encodedToken}` : '';
+  return {
+    rssUrl: `${feedBase}/feed/${encodedKey}${tokenSuffix}`,
+    atomUrl: `${feedBase}/feed/${encodedKey}?format=atom${atomTokenSuffix}`,
+  };
+}
+
+function escapeRegExp(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function hasFeedErrorNotification(notifications, username) {
+  if (!username || !Array.isArray(notifications) || notifications.length === 0) return false;
+  const re = new RegExp(`@${escapeRegExp(username)}(?![A-Za-z0-9_.-])`);
+  return notifications.some((n) => !n.resolved && n.type === 'error' && re.test(String(n.message || '')));
 }
 
 /**
@@ -95,19 +153,61 @@ function parseCookies(header) {
  * @param {object} bridge - bridge object with main process callbacks
  */
 function startFeedServer(store, bridge = {}) {
+  if (server) {
+    stopFeedServer();
+  }
+
   const port = store.get('serverPort') || 3845;
   const sessionSecret = getOrCreateSessionSecret(store);
   const app = express();
 
-  // Parse body
-  app.use(express.json({ limit: '15mb' }));
-  app.use(express.urlencoded({ extended: true, limit: '15mb' }));
+  // Simple in-memory rate limiter for /api/login (15 failed attempts per 15 min per client)
+  const loginAttempts = new Map();
+  const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+  const MAX_LOGIN_ATTEMPTS = 15;
 
-  // CORS
-  app.use((_req, res, next) => {
+  function getClientKey(req) {
+    const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+    return fwd || req.ip || (req.socket && req.socket.remoteAddress) || 'unknown';
+  }
+
+  function isLoginRateLimited(clientKey) {
+    const now = Date.now();
+    const rec = loginAttempts.get(clientKey);
+    if (!rec) return false;
+    if (now - rec.windowStart > LOGIN_WINDOW_MS) {
+      loginAttempts.delete(clientKey);
+      return false;
+    }
+    return rec.count >= MAX_LOGIN_ATTEMPTS;
+  }
+
+  function recordFailedLogin(clientKey) {
+    const now = Date.now();
+    const rec = loginAttempts.get(clientKey);
+    if (!rec || now - rec.windowStart > LOGIN_WINDOW_MS) {
+      if (loginAttempts.size > 500) {
+        for (const [k, v] of loginAttempts.entries()) {
+          if (now - v.windowStart > LOGIN_WINDOW_MS) loginAttempts.delete(k);
+        }
+      }
+      loginAttempts.set(clientKey, { count: 1, windowStart: now });
+    } else {
+      rec.count += 1;
+    }
+  }
+
+  // Parse JSON body (2MB is plenty for all API & wizard payloads)
+  app.use(express.json({ limit: '2mb' }));
+
+  // CORS + preflight
+  app.use((req, res, next) => {
     res.header('Access-Control-Allow-Origin', '*');
     res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization');
     res.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    if (req.method === 'OPTIONS') {
+      return res.sendStatus(204);
+    }
     next();
   });
 
@@ -118,8 +218,8 @@ function startFeedServer(store, bridge = {}) {
     }
     if (req.url.startsWith('/remote/api/') || req.url.startsWith('/remote/feed/')) {
       req.url = req.url.slice('/remote'.length);
-    } else if (req.url === '/remote/feeds.json') {
-      req.url = '/feeds.json';
+    } else if (/^\/remote\/feeds\.json(?:\?|$)/.test(req.url)) {
+      req.url = req.url.slice('/remote'.length);
     } else if (req.url.startsWith('/search_engines/api/')) {
       req.url = req.url.slice('/search_engines'.length);
     } else if (req.url.startsWith('/engines/api/')) {
@@ -130,35 +230,49 @@ function startFeedServer(store, bridge = {}) {
 
   // Serve remote web static assets on /remote-assets, /remote/remote-assets, and /search_engines/assets.
   // In packaged builds with asarUnpack, resolve to app.asar.unpacked to avoid temporary file extraction.
-  const unpackedWebDir = path.join(__dirname.replace(/app\.asar$/, 'app.asar.unpacked'), 'remote-web');
+  const unpackedWebDir = path.join(
+    __dirname.replace(/app\.asar(?=[\\/]|$)/, 'app.asar.unpacked'),
+    'remote-web'
+  );
   const remoteWebDir = fs.existsSync(unpackedWebDir)
     ? unpackedWebDir
     : path.join(__dirname, 'remote-web');
-  const staticMiddleware = express.static(remoteWebDir);
+
+  // Cache static file paths once at startup
+  const indexHtmlPath = path.join(remoteWebDir, 'index.html');
+  const hasIndexHtml = fs.existsSync(indexHtmlPath);
+  const searchEnginesHtmlPath = path.join(remoteWebDir, 'search-engines.html');
+  const hasSearchEnginesHtml = fs.existsSync(searchEnginesHtmlPath);
+  const faviconPngPath = path.join(remoteWebDir, 'favicon.png');
+  const hasFaviconPng = fs.existsSync(faviconPngPath);
+  const searchFaviconSvgPath = path.join(remoteWebDir, 'search-favicon.svg');
+  const hasSearchFaviconSvg = fs.existsSync(searchFaviconSvgPath);
+
+  const staticMiddleware = express.static(remoteWebDir, { maxAge: '1h' });
   app.use('/remote-assets', staticMiddleware);
   app.use('/remote/remote-assets', staticMiddleware);
   app.use('/search_engines/assets', staticMiddleware);
 
   // Serve favicons directly so browser /favicon.ico probes succeed
   app.get(['/favicon.ico', '/remote/favicon.ico'], (_req, res) => {
-    const pngPath = path.join(remoteWebDir, 'favicon.png');
-    if (fs.existsSync(pngPath)) {
+    if (hasFaviconPng) {
       res.type('image/png');
-      return res.sendFile(pngPath);
+      res.set('Cache-Control', 'public, max-age=86400');
+      return res.sendFile(faviconPngPath);
     }
     return res.status(204).end();
   });
 
   app.get('/search_engines/favicon.ico', (_req, res) => {
-    const svgPath = path.join(remoteWebDir, 'search-favicon.svg');
-    const pngPath = path.join(remoteWebDir, 'favicon.png');
-    if (fs.existsSync(svgPath)) {
+    if (hasSearchFaviconSvg) {
       res.type('image/svg+xml');
-      return res.sendFile(svgPath);
+      res.set('Cache-Control', 'public, max-age=86400');
+      return res.sendFile(searchFaviconSvgPath);
     }
-    if (fs.existsSync(pngPath)) {
+    if (hasFaviconPng) {
       res.type('image/png');
-      return res.sendFile(pngPath);
+      res.set('Cache-Control', 'public, max-age=86400');
+      return res.sendFile(faviconPngPath);
     }
     return res.status(204).end();
   });
@@ -166,50 +280,65 @@ function startFeedServer(store, bridge = {}) {
   // ── Public RSS Feed Endpoint ───────────────────────────────────────────────
   const feedHandler = (req, res, next) => {
     const expectedToken = store.get('feedToken');
-    if (expectedToken) {
-      const queryToken = req.query.token;
-      const headerToken = (req.headers.authorization || '').startsWith('Bearer ')
-        ? req.headers.authorization.slice(7)
-        : null;
-      if (queryToken !== expectedToken && headerToken !== expectedToken) {
-        return res.status(401).json({ error: 'Unauthorized — valid token required' });
-      }
+    if (expectedToken && !isValidFeedToken(req, expectedToken)) {
+      return res.status(401).json({ error: 'Unauthorized — valid token required' });
     }
 
-    let { username } = req.params;
+    let rawUsername = String(req.params.username || '');
+    // Reject path traversal attempts or path separators
+    if (!rawUsername || rawUsername.includes('/') || rawUsername.includes('\\') || rawUsername.includes('..') || rawUsername.includes('\0')) {
+      return res.status(400).json({ error: 'Invalid feed identifier' });
+    }
+
+    let username = rawUsername;
     if (username.endsWith('.rss.xml')) username = username.slice(0, -8);
     else if (username.endsWith('.atom.xml')) username = username.slice(0, -9);
     else if (username.endsWith('.xml')) username = username.slice(0, -4);
 
-    const format = req.query.format === 'atom' || (req.params.username && req.params.username.endsWith('.atom.xml')) ? 'atom' : 'rss';
-    const ext = format === 'atom' ? 'atom.xml' : 'rss.xml';
-    const filePath = path.join(getFeedDir(), `${username}.${ext}`);
+    if (!username || username === '.' || username === '..') {
+      return res.status(400).json({ error: 'Invalid feed identifier' });
+    }
 
-    if (!fs.existsSync(filePath)) {
-      if (typeof next === 'function') return next();
-      return res.status(404).send(`Feed not found for @${username}`);
+    const format = req.query.format === 'atom' || rawUsername.endsWith('.atom.xml') ? 'atom' : 'rss';
+    const ext = format === 'atom' ? 'atom.xml' : 'rss.xml';
+    const feedDir = path.resolve(getFeedDir());
+    const fileName = `${username}.${ext}`;
+    const resolvedPath = path.resolve(feedDir, fileName);
+
+    // Ensure resolved file stays strictly inside feedDir
+    if (!resolvedPath.startsWith(feedDir + path.sep)) {
+      return res.status(400).json({ error: 'Invalid feed path' });
     }
 
     const contentType =
       format === 'atom' ? 'application/atom+xml' : 'application/rss+xml';
-    res.header('Content-Type', `${contentType}; charset=utf-8`);
-    res.sendFile(filePath);
+    res.set('Content-Type', `${contentType}; charset=utf-8`);
+    res.set('Cache-Control', expectedToken ? 'private, max-age=60' : 'public, max-age=60');
+    res.sendFile(fileName, { root: feedDir }, (err) => {
+      if (err && !res.headersSent) {
+        if (err.code === 'ENOENT') {
+          return res.status(404).type('text/plain').send('Feed not found');
+        }
+        return next(err);
+      }
+    });
   };
 
   app.get('/feed/:username', feedHandler);
-  app.get('/remote/feed/:username', feedHandler);
   // Also match when Tailscale Funnel /feed strips the /feed prefix:
+  const RESERVED_ROOT_SEGMENTS = new Set([
+    'feeds.json',
+    'remote',
+    'search_engines',
+    'engines',
+    'api',
+    'robots.txt',
+    'apple-touch-icon.png',
+    'apple-touch-icon-precomposed.png',
+  ]);
   app.get('/:username([a-zA-Z0-9_.-]+)', (req, res, next) => {
     const u = req.params.username;
-    if (
-      u === 'feeds.json' ||
-      u === 'remote' ||
-      u === 'remote-assets' ||
-      u === 'search_engines' ||
-      u === 'engines' ||
-      u === 'favicon.ico' ||
-      u.startsWith('api')
-    ) {
+    if (RESERVED_ROOT_SEGMENTS.has(u)) {
       return next();
     }
     return feedHandler(req, res, next);
@@ -217,20 +346,32 @@ function startFeedServer(store, bridge = {}) {
 
   // ── Auth Endpoints ────────────────────────────────────────────────────────
   app.post('/api/login', (req, res) => {
+    const clientKey = getClientKey(req);
+    if (isLoginRateLimited(clientKey)) {
+      return res.status(429).json({ error: 'Too many login attempts. Please wait a few minutes and try again.' });
+    }
+
     const { username, password, rememberMe } = req.body || {};
     const expectedUser = store.get('remoteUsername') || 'admin';
     const expectedPass = store.get('remotePassword') || '';
 
     if (!expectedPass) {
-      return res.status(500).json({ error: 'Remote password not configured on Mac Mini' });
+      return res.status(500).json({ error: 'Remote password not configured on host' });
     }
 
-    if (username === expectedUser && password === expectedPass) {
+    if (
+      typeof username === 'string' &&
+      typeof password === 'string' &&
+      safeEqual(username, expectedUser) &&
+      safeEqual(password, expectedPass)
+    ) {
+      loginAttempts.delete(clientKey);
       const stayLoggedIn = Boolean(rememberMe);
       const token = createSessionToken(store, sessionSecret, username, stayLoggedIn);
       const cookieOpts = {
         httpOnly: true,
         sameSite: 'lax',
+        secure: isRequestHttps(req),
         path: '/',
       };
       if (stayLoggedIn) {
@@ -240,11 +381,12 @@ function startFeedServer(store, bridge = {}) {
       return res.json({ success: true, token, username, rememberMe: stayLoggedIn });
     }
 
+    recordFailedLogin(clientKey);
     return res.status(401).json({ error: 'Invalid username or password' });
   });
 
-  app.post('/api/logout', (_req, res) => {
-    res.clearCookie('unsocial_session', { path: '/' });
+  app.post('/api/logout', (req, res) => {
+    res.clearCookie('unsocial_session', { path: '/', secure: isRequestHttps(req), sameSite: 'lax' });
     res.json({ success: true });
   });
 
@@ -252,9 +394,8 @@ function startFeedServer(store, bridge = {}) {
   function requireWebAuth(req, res, next) {
     const cookies = parseCookies(req.headers.cookie);
     const cookieToken = cookies['unsocial_session'];
-    const headerToken = (req.headers.authorization || '').startsWith('Bearer ')
-      ? req.headers.authorization.slice(7)
-      : null;
+    const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
+    const headerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : null;
     const token = cookieToken || headerToken;
 
     const session = verifySessionToken(store, sessionSecret, token);
@@ -278,6 +419,7 @@ function startFeedServer(store, bridge = {}) {
       res.cookie('unsocial_session', refreshedToken, {
         httpOnly: true,
         sameSite: 'lax',
+        secure: isRequestHttps(req),
         path: '/',
         maxAge: 365 * 24 * 3600 * 1000,
       });
@@ -342,8 +484,7 @@ function startFeedServer(store, bridge = {}) {
         );
       }
 
-      store.set('searchEngines', nextEngines);
-      store.set('searchEngineGroups', nextGroups);
+      store.set({ searchEngines: nextEngines, searchEngineGroups: nextGroups });
       res.json({ success: true, engine: newEngine, engines: nextEngines, groups: nextGroups });
     } catch (err) {
       res.status(400).json({ error: err.message });
@@ -381,8 +522,7 @@ function startFeedServer(store, bridge = {}) {
         });
       }
 
-      store.set('searchEngines', nextEngines);
-      store.set('searchEngineGroups', nextGroups);
+      store.set({ searchEngines: nextEngines, searchEngineGroups: nextGroups });
       res.json({ success: true, engine: updatedEngine, engines: nextEngines, groups: nextGroups });
     } catch (err) {
       res.status(400).json({ error: err.message });
@@ -401,8 +541,7 @@ function startFeedServer(store, bridge = {}) {
         engineIds: g.engineIds.filter((eid) => eid !== id),
       }));
 
-      store.set('searchEngines', nextEngines);
-      store.set('searchEngineGroups', nextGroups);
+      store.set({ searchEngines: nextEngines, searchEngineGroups: nextGroups });
       res.json({ success: true, engines: nextEngines, groups: nextGroups });
     } catch (err) {
       res.status(400).json({ error: err.message });
@@ -491,41 +630,26 @@ function startFeedServer(store, bridge = {}) {
     }
   });
 
-  app.get('/api/telegram/channels', requireWebAuth, async (_req, res) => {
-    try {
-      if (!bridge.listTelegramChannels) {
-        throw new Error('Telegram channel listing not available');
-      }
-      const channels = await bridge.listTelegramChannels();
-      res.json({ channels });
-    } catch (err) {
-      res.status(400).json({ error: err.message });
-    }
-  });
+  function enrichFeedsList(feeds) {
+    const feedBase = resolveFeedBaseUrl(store);
+    const token = store.get('feedToken');
+    const notifications = bridge.getNotifications ? (bridge.getNotifications() || []) : [];
+
+    return (feeds || []).map((f) => {
+      const key = f.feedKey || f.username;
+      const urls = buildFeedUrls(feedBase, key, token);
+      return {
+        ...f,
+        hasErrorNotification: hasFeedErrorNotification(notifications, f.username),
+        ...urls,
+      };
+    });
+  }
 
   // ── Remote API: Feeds List ────────────────────────────────────────────────
   app.get('/api/feeds', requireWebAuth, (_req, res) => {
     const feeds = store.get('feeds') || [];
-    const feedBase = resolveFeedBaseUrl(store);
-    const token = store.get('feedToken');
-    const tokenSuffix = token ? `?token=${token}` : '';
-    const atomTokenSuffix = token ? `&token=${token}` : '';
-    const notifications = bridge.getNotifications ? (bridge.getNotifications() || []) : [];
-
-    const enrichedFeeds = feeds.map((f) => {
-      const key = f.feedKey || f.username;
-      const hasErrorNotification = notifications.some(
-        (n) => !n.resolved && n.type === 'error' && String(n.message || '').includes(`@${f.username}`)
-      );
-      return {
-        ...f,
-        hasErrorNotification,
-        rssUrl: `${feedBase}/feed/${key}${tokenSuffix}`,
-        atomUrl: `${feedBase}/feed/${key}?format=atom${atomTokenSuffix}`,
-      };
-    });
-
-    res.json({ feeds: enrichedFeeds });
+    res.json({ feeds: enrichFeedsList(feeds) });
   });
 
   // ── Remote API: Add Feed ──────────────────────────────────────────────────
@@ -537,14 +661,9 @@ function startFeedServer(store, bridge = {}) {
       const entry = await bridge.addFeed(req.body);
       const feedBase = resolveFeedBaseUrl(store);
       const token = store.get('feedToken');
-      const tokenSuffix = token ? `?token=${token}` : '';
-      const key = entry.feedKey || entry.username;
+      const { rssUrl } = buildFeedUrls(feedBase, entry.feedKey || entry.username, token);
 
-      res.json({
-        success: true,
-        feed: entry,
-        rssUrl: `${feedBase}/feed/${key}${tokenSuffix}`,
-      });
+      res.json({ success: true, feed: entry, rssUrl });
     } catch (err) {
       res.status(400).json({ error: err.message });
     }
@@ -561,14 +680,9 @@ function startFeedServer(store, bridge = {}) {
       const entry = await bridge.reconfigureFeed(oldUsername, oldPlatform, payload);
       const feedBase = resolveFeedBaseUrl(store);
       const token = store.get('feedToken');
-      const tokenSuffix = token ? `?token=${token}` : '';
-      const key = entry.feedKey || entry.username;
+      const { rssUrl } = buildFeedUrls(feedBase, entry.feedKey || entry.username, token);
 
-      res.json({
-        success: true,
-        feed: entry,
-        rssUrl: `${feedBase}/feed/${key}${tokenSuffix}`,
-      });
+      res.json({ success: true, feed: entry, rssUrl });
     } catch (err) {
       res.status(400).json({ error: err.message });
     }
@@ -606,32 +720,16 @@ function startFeedServer(store, bridge = {}) {
       if (!bridge.renameFeed) throw new Error('Feed rename not available in bridge');
 
       const feeds = await bridge.renameFeed(username, platform, newAlias, filterKeywords, usesLogin);
+      const enriched = enrichFeedsList(feeds);
       const plat = platform || 'instagram';
-      const target = (feeds || []).find(
+      const target = enriched.find(
         (f) => f.username === username && (f.platform || 'instagram') === plat
-      );
-
-      const feedBase = resolveFeedBaseUrl(store);
-      const token = store.get('feedToken');
-      const tokenSuffix = token ? `?token=${token}` : '';
-      const atomTokenSuffix = token ? `&token=${token}` : '';
-      const key = target ? (target.feedKey || target.username) : username;
+      ) || null;
 
       res.json({
         success: true,
-        feed: target ? {
-          ...target,
-          rssUrl: `${feedBase}/feed/${key}${tokenSuffix}`,
-          atomUrl: `${feedBase}/feed/${key}?format=atom${atomTokenSuffix}`,
-        } : null,
-        feeds: (feeds || []).map((f) => {
-          const k = f.feedKey || f.username;
-          return {
-            ...f,
-            rssUrl: `${feedBase}/feed/${k}${tokenSuffix}`,
-            atomUrl: `${feedBase}/feed/${k}?format=atom${atomTokenSuffix}`,
-          };
-        }),
+        feed: target,
+        feeds: enriched,
       });
     } catch (err) {
       res.status(400).json({ error: err.message });
@@ -706,14 +804,9 @@ function startFeedServer(store, bridge = {}) {
       }
       const feedBase = resolveFeedBaseUrl(store);
       const token = store.get('feedToken');
-      const tokenSuffix = token ? `?token=${token}` : '';
-      const key = entry.feedKey || entry.username;
+      const { rssUrl } = buildFeedUrls(feedBase, entry.feedKey || entry.username, token);
 
-      res.json({
-        success: true,
-        feed: entry,
-        rssUrl: `${feedBase}/feed/${key}${tokenSuffix}`,
-      });
+      res.json({ success: true, feed: entry, rssUrl });
     } catch (err) {
       res.status(400).json({ error: err.message });
     }
@@ -730,35 +823,29 @@ function startFeedServer(store, bridge = {}) {
   });
 
   // ── Feeds Discovery (JSON) & Root Web Handler ─────────────────────────────
-  app.get('/feeds.json', (req, res) => {
+  app.get('/feeds.json', async (req, res) => {
     const expectedToken = store.get('feedToken');
-    if (expectedToken) {
-      const queryToken = req.query.token;
-      const headerToken = (req.headers.authorization || '').startsWith('Bearer ')
-        ? req.headers.authorization.slice(7)
-        : null;
-      if (queryToken !== expectedToken && headerToken !== expectedToken) {
-        return res.status(401).json({ error: 'Unauthorized — valid token required' });
-      }
+    if (expectedToken && !isValidFeedToken(req, expectedToken)) {
+      return res.status(401).json({ error: 'Unauthorized — valid token required' });
     }
 
     const feedDir = getFeedDir();
-    if (!fs.existsSync(feedDir)) return res.json({ feeds: [] });
+    let dirEntries = [];
+    try {
+      dirEntries = await fs.promises.readdir(feedDir);
+    } catch (_) {
+      return res.json({ feeds: [] });
+    }
 
-    const files = fs
-      .readdirSync(feedDir)
+    const files = dirEntries
       .filter((f) => f.endsWith('.rss.xml'))
-      .map((f) => f.replace('.rss.xml', ''));
+      .map((f) => f.slice(0, -8));
 
     const feedBase = resolveFeedBaseUrl(store);
-    const token = store.get('feedToken');
-    const tokenSuffix = token ? `?token=${token}` : '';
-    const atomTokenSuffix = token ? `&token=${token}` : '';
-    const feeds = files.map((username) => ({
-      username,
-      rss: `${feedBase}/feed/${username}${tokenSuffix}`,
-      atom: `${feedBase}/feed/${username}?format=atom${atomTokenSuffix}`,
-    }));
+    const feeds = files.map((username) => {
+      const { rssUrl, atomUrl } = buildFeedUrls(feedBase, username, expectedToken);
+      return { username, rss: rssUrl, atom: atomUrl };
+    });
 
     res.json({ feeds });
   });
@@ -770,28 +857,24 @@ function startFeedServer(store, bridge = {}) {
       return res.redirect(307, '/feeds.json');
     }
 
-    // Serve Mobile Web UI
-    const indexPath = path.join(remoteWebDir, 'index.html');
-    if (fs.existsSync(indexPath)) {
-      res.sendFile(indexPath);
+    if (hasIndexHtml) {
+      res.sendFile(indexHtmlPath);
     } else {
       res.redirect('/feeds.json');
     }
   });
 
   app.get(['/remote', '/remote/'], (_req, res) => {
-    const indexPath = path.join(remoteWebDir, 'index.html');
-    if (fs.existsSync(indexPath)) {
-      res.sendFile(indexPath);
+    if (hasIndexHtml) {
+      res.sendFile(indexHtmlPath);
     } else {
       res.redirect('/');
     }
   });
 
   app.get(['/search_engines', '/search_engines/'], (_req, res) => {
-    const searchEnginesPath = path.join(remoteWebDir, 'search-engines.html');
-    if (fs.existsSync(searchEnginesPath)) {
-      res.sendFile(searchEnginesPath);
+    if (hasSearchEnginesHtml) {
+      res.sendFile(searchEnginesHtmlPath);
     } else {
       res.status(404).send('Search Engines UI not found');
     }
@@ -813,6 +896,7 @@ function startFeedServer(store, bridge = {}) {
 }
 
 function stopFeedServer() {
+  closeAllRemoteWizards();
   if (server) {
     server.close();
     server = null;

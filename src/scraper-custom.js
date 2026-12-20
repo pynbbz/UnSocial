@@ -16,8 +16,6 @@ const { getRealisticUserAgent } = require('./user-agent');
 
 const NOISE_COOKIE_REGEX = /^(_ga|_gid|_gat|_gcl_|_fbp|_fbc|__utma|__utmb|__utmc|__utmt|__utmz|_hj|mp_|ajs_|amplitude|intercom|hubspot|__cf_bm|cf_clearance|_cfuvid|Optanon|CookieConsent|cookie_notice|euconsent|gdpr|ccpa|_pk_|_sp_|_uet|_pin_|_ttp|mbox|s_cc|s_sq|s_vi|AMCV_|AMCVS_)/i;
 
-const AUTH_COOKIE_REGEX = /(session|sess|token|auth|jwt|sid|uid|userid|user_id|logged_in|login|remember|pass|acct|account|credential|bearer|access_|refresh_|id_token|connect\.sid|phpsessid|jsessionid|asp\.net_sessionid|laravel_session|wordpress_logged_in|xf_user|xf_session|_forum_session|patron|member|sub_)/i;
-
 // Stricter pattern used for auto-detection: requires the auth keyword to be a
 // separate name segment, and excludes well-known tracking / anti-fraud cookies
 // (which are present for anonymous visitors too).
@@ -254,12 +252,33 @@ async function isCloudflareChallenge(webContents) {
   }
 }
 
+const MULTI_PART_PUBLIC_SUFFIXES = new Set([
+  'co.uk', 'org.uk', 'ac.uk', 'gov.uk', 'me.uk', 'net.uk',
+  'com.au', 'net.au', 'org.au', 'edu.au', 'gov.au',
+  'co.nz', 'org.nz', 'net.nz',
+  'co.jp', 'ne.jp', 'or.jp', 'ac.jp',
+  'com.br', 'org.br', 'net.br',
+  'com.mx', 'com.ar', 'com.co', 'com.pe',
+  'co.za', 'co.in', 'co.kr', 'co.id', 'co.il',
+  'com.cn', 'com.hk', 'com.tw', 'com.sg', 'com.my', 'com.tr', 'com.ua', 'com.pl',
+]);
+
 function getDomainPartsFromUrl(rawUrl) {
   try {
     const u = new URL(rawUrl.startsWith('http') ? rawUrl : 'https://' + rawUrl);
     const hostname = u.hostname.toLowerCase();
+    // IP addresses or single-label hosts have no parent baseDomain
+    if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(hostname) || hostname.includes(':')) {
+      return { hostname, baseDomain: hostname, origin: u.origin };
+    }
     const parts = hostname.split('.');
-    const baseDomain = parts.length > 2 ? parts.slice(-2).join('.') : hostname;
+    let baseDomain = hostname;
+    if (parts.length > 2) {
+      const lastTwo = parts.slice(-2).join('.');
+      baseDomain = MULTI_PART_PUBLIC_SUFFIXES.has(lastTwo)
+        ? (parts.length >= 3 ? parts.slice(-3).join('.') : hostname)
+        : lastTwo;
+    }
     return { hostname, baseDomain, origin: u.origin };
   } catch (_) {
     return { hostname: '', baseDomain: '', origin: '' };
@@ -282,9 +301,9 @@ async function getSiteCookies(rawUrl) {
   if (!hostname) return { all: [], nonNoise: [], authLike: [], isGuest: false, isPhpBBLoggedIn: false };
 
   try {
-    const allCookies = await session.defaultSession.cookies.get({});
+    const domainCookies = await session.defaultSession.cookies.get({ domain: baseDomain });
     const nowSec = Date.now() / 1000;
-    const matching = allCookies.filter((c) => {
+    const matching = domainCookies.filter((c) => {
       if (!c || !c.name || !c.value) return false;
       if (c.expirationDate && c.expirationDate < nowSec) return false;
       return cookieMatchesDomain(c.domain, hostname, baseDomain);
@@ -318,16 +337,18 @@ async function clearSiteCookiesAndStorage(rawUrl, preserveCloudflare = true) {
         ? ['localstorage', 'indexdb', 'websql', 'serviceworkers', 'cachestorage']
         : ['cookies', 'localstorage', 'indexdb', 'websql', 'serviceworkers', 'cachestorage'];
       await session.defaultSession.clearStorageData({ origin, storages });
-      const wwwOrigin = origin.replace('://', '://www.');
-      if (wwwOrigin !== origin) {
-        await session.defaultSession.clearStorageData({ origin: wwwOrigin, storages }).catch(() => {});
+      const altOrigin = /^https?:\/\/www\./i.test(origin)
+        ? origin.replace(/^(https?:\/\/)www\./i, '$1')
+        : origin.replace(/^(https?:\/\/)/i, '$1www.');
+      if (altOrigin !== origin) {
+        await session.defaultSession.clearStorageData({ origin: altOrigin, storages }).catch(() => {});
       }
     }
   } catch (_) {}
 
   try {
-    const allCookies = await session.defaultSession.cookies.get({});
-    for (const cookie of allCookies) {
+    const domainCookies = await session.defaultSession.cookies.get({ domain: baseDomain });
+    for (const cookie of domainCookies) {
       if (cookieMatchesDomain(cookie.domain, hostname, baseDomain)) {
         // Preserve Cloudflare clearance cookies so clearing session cookies doesn't trap the user in Cloudflare challenge loops
         if (preserveCloudflare && /^(__cf|cf_clearance|_cfuvid)/i.test(cookie.name)) {
@@ -357,7 +378,7 @@ async function clearSiteCookiesAndStorage(rawUrl, preserveCloudflare = true) {
  * @returns {Promise<{pageUrl, selector, feedName, usesLogin, authCookieNames, profileData}>}
  */
 function startCustomWizard(siteUrl, parentWindow, options = {}) {
-  return new Promise(async (resolve, reject) => {
+  return new Promise((resolve, reject) => {
     const isReconfigure = Boolean(options && options.isReconfigure);
     const existingFeedName = (options && options.existingFeedName) || '';
     const existingUsesLogin = Boolean(options && options.existingUsesLogin);
@@ -377,9 +398,6 @@ function startCustomWizard(siteUrl, parentWindow, options = {}) {
     } catch (_) {
       origin = siteUrl;
     }
-
-    const initialCookies = await getSiteCookies(siteUrl);
-    const initialCookieNames = new Set(initialCookies.nonNoise.map((c) => c.name));
 
     const wizardWin = new BrowserWindow({
       width: 1280,
@@ -449,14 +467,21 @@ function startCustomWizard(siteUrl, parentWindow, options = {}) {
       onCloudflareCleared: cleanupCfPoll,
     });
 
-    // ── Re-inject toolbar whenever a page finishes loading ──────────────
+    // ── Re-inject toolbar whenever a page finishes loading (debounced) ──
+    let toolbarDebounceTimer = null;
     const refreshToolbarIfNeeded = () => {
       if (step === 'select' || step === 'scroll' || step === 'done') return;
-      const currentUrl = wizardWin.webContents.getURL();
-      if (currentUrl && !currentUrl.startsWith('about:') && (step === 'reconfigure' || step === 'navigate')) {
-        targetUrl = currentUrl;
-      }
-      injectToolbar(wizardWin, step, targetUrl, toolbarOpts()).catch(() => {});
+      if (toolbarDebounceTimer) clearTimeout(toolbarDebounceTimer);
+      toolbarDebounceTimer = setTimeout(() => {
+        toolbarDebounceTimer = null;
+        if (wizardWin.isDestroyed()) return;
+        if (step === 'select' || step === 'scroll' || step === 'done') return;
+        const currentUrl = wizardWin.webContents.getURL();
+        if (currentUrl && !currentUrl.startsWith('about:') && (step === 'reconfigure' || step === 'navigate')) {
+          targetUrl = currentUrl;
+        }
+        injectToolbar(wizardWin, step, targetUrl, toolbarOpts()).catch(() => {});
+      }, 100);
     };
 
     wizardWin.webContents.on('did-finish-load', () => {
@@ -481,137 +506,136 @@ function startCustomWizard(siteUrl, parentWindow, options = {}) {
     // ── Messages from injected JS (via preload bridge) ──────────────────
     wizardWin.webContents.on('ipc-message', async (_event, channel, subChannel, data) => {
       if (channel !== 'custom-wizard-msg') return;
-
-      switch (subChannel) {
-        case 'login-done': {
-          if (data && typeof data.usesLogin === 'boolean') {
-            userMarkedLogin = data.usesLogin;
+      try {
+        switch (subChannel) {
+          case 'login-done': {
+            if (data && typeof data.usesLogin === 'boolean') {
+              userMarkedLogin = data.usesLogin;
+            }
+            step = 'navigate';
+            injectToolbar(wizardWin, step, targetUrl, toolbarOpts()).catch(() => {});
+            break;
           }
-          step = 'navigate';
-          injectToolbar(wizardWin, step, targetUrl, toolbarOpts()).catch(() => {});
-          break;
-        }
 
-        case 'navigate-to': {
-          let nextUrl = String(data || '').trim();
-          if (nextUrl && !/^https?:\/\//i.test(nextUrl)) nextUrl = 'https://' + nextUrl;
-          targetUrl = nextUrl || targetUrl;
-          step = isReconfigure ? 'reconfigure-loading' : 'navigate-loading';
-          wizardWin.loadURL(targetUrl);
-          break;
-        }
-
-        case 'go-back': {
-          if (wizardWin.webContents.canGoBack()) wizardWin.webContents.goBack();
-          break;
-        }
-
-        case 'reload-page': {
-          wizardWin.webContents.reload();
-          break;
-        }
-
-        case 'clear-cookies': {
-          const currentUrl = wizardWin.webContents.getURL() || targetUrl;
-          await clearSiteCookiesAndStorage(currentUrl, true);
-          if (siteUrl && siteUrl !== currentUrl) {
-            await clearSiteCookiesAndStorage(siteUrl, true);
+          case 'navigate-to': {
+            let nextUrl = String(data || '').trim();
+            if (nextUrl && !/^https?:\/\//i.test(nextUrl)) nextUrl = 'https://' + nextUrl;
+            targetUrl = nextUrl || targetUrl;
+            step = isReconfigure ? 'reconfigure-loading' : 'navigate-loading';
+            wizardWin.loadURL(targetUrl).catch(() => {});
+            break;
           }
-          step = 'reconfigure-loading';
-          wizardWin.loadURL(origin || siteUrl);
-          break;
-        }
 
-        case 'confirm-login-only': {
-          step = 'done';
-          finish(null, {
-            loginOnly: true,
-            pageUrl: targetUrl,
-            usesLogin: true,
-          });
-          break;
-        }
+          case 'go-back': {
+            if (wizardWin.webContents.canGoBack()) wizardWin.webContents.goBack();
+            break;
+          }
 
-        case 'start-selector': {
-          step = 'select';
-          const currentUrl = wizardWin.webContents.getURL();
-          if (currentUrl && !currentUrl.startsWith('about:')) targetUrl = currentUrl;
-          // Pre-check "Uses Login" only if the user said they logged in, existing feed uses login, or the
-          // page itself shows a logged-in session (logout link). Cookies alone
-          // are unreliable — many sites give guests "session" cookies too.
-          const pageLogin = await detectLoginState(wizardWin.webContents);
-          const curCookies = await getSiteCookies(targetUrl);
-          const defaultUsesLogin = userMarkedLogin !== null
-            ? userMarkedLogin
-            : (existingUsesLogin || pageLogin.state === 'logged-in' || curCookies.isPhpBBLoggedIn);
-          injectSelector(wizardWin, defaultUsesLogin, { isReconfigure, existingFeedName }).catch(() => { });
-          break;
-        }
+          case 'reload-page': {
+            wizardWin.webContents.reload();
+            break;
+          }
 
-        case 'confirm-items': {
-          // data = { selector, items: [...], feedName, usesLogin }
-          // Transition to scroll step so user can optionally configure scrolling
-          step = 'scroll';
-          // Stash the selection data for after the scroll step
-          wizardWin.__unsocialSelectionData = data;
-          injectScrollStep(wizardWin, { isReconfigure, existingScrollCount, existingScrollSelector }).catch(() => { });
-          break;
-        }
+          case 'clear-cookies': {
+            const currentUrl = wizardWin.webContents.getURL() || targetUrl;
+            await clearSiteCookiesAndStorage(currentUrl, true);
+            if (siteUrl && siteUrl !== currentUrl) {
+              await clearSiteCookiesAndStorage(siteUrl, true);
+            }
+            if (wizardWin.isDestroyed()) break;
+            step = 'reconfigure-loading';
+            wizardWin.loadURL(origin || siteUrl).catch(() => {});
+            break;
+          }
 
-        case 'finish-scroll': {
-          // data = { scrollSelector, scrollCount }
-          step = 'done';
-          const selData = wizardWin.__unsocialSelectionData || {};
-          const scrollSelector = (data && data.scrollSelector) || null;
-          const scrollCount = (data && data.scrollCount) || 0;
-          const resolvedFeedName = selData.feedName || existingFeedName || deriveFeedName(targetUrl);
-          const profileData = buildProfileData(selData.items, resolvedFeedName, targetUrl);
-          const finalCookies = await getSiteCookies(targetUrl);
-          const usesLogin = typeof selData.usesLogin === 'boolean'
-            ? selData.usesLogin
-            : Boolean(userMarkedLogin !== null ? userMarkedLogin : existingUsesLogin);
-          const authCookieNames = usesLogin
-            ? (finalCookies.authLike.length > 0 ? finalCookies.authLike : finalCookies.nonNoise).map((c) => c.name)
-            : [];
-          const pageLogin = await detectLoginState(wizardWin.webContents);
-          const isPhpBBLoggedIn = finalCookies.isPhpBBLoggedIn;
-          const isGuest = finalCookies.isGuest;
-          const loginState = (pageLogin.state === 'logged-in' || isPhpBBLoggedIn)
-            ? 'logged-in'
-            : (isGuest || pageLogin.state === 'logged-out')
-              ? 'logged-out'
-              : pageLogin.state;
-          finish(null, {
-            pageUrl: targetUrl,
-            selector: selData.selector,
-            feedName: resolvedFeedName,
-            scrollSelector,
-            scrollCount,
-            usesLogin,
-            authCookieNames,
-            loginState,
-            profileData,
-          });
-          break;
-        }
+          case 'confirm-login-only': {
+            step = 'done';
+            finish(null, {
+              loginOnly: true,
+              pageUrl: targetUrl,
+              usesLogin: true,
+            });
+            break;
+          }
 
-        case 'cancel':
-          finish(new Error('Custom feed wizard was cancelled'));
-          break;
+          case 'start-selector': {
+            step = 'select';
+            if (toolbarDebounceTimer) { clearTimeout(toolbarDebounceTimer); toolbarDebounceTimer = null; }
+            const currentUrl = wizardWin.webContents.getURL();
+            if (currentUrl && !currentUrl.startsWith('about:')) targetUrl = currentUrl;
+            const pageLogin = await detectLoginState(wizardWin.webContents);
+            const curCookies = await getSiteCookies(targetUrl);
+            if (wizardWin.isDestroyed()) break;
+            const defaultUsesLogin = userMarkedLogin !== null
+              ? userMarkedLogin
+              : (existingUsesLogin || pageLogin.state === 'logged-in' || curCookies.isPhpBBLoggedIn);
+            injectSelector(wizardWin, defaultUsesLogin, { isReconfigure, existingFeedName }).catch(() => {});
+            break;
+          }
+
+          case 'confirm-items': {
+            step = 'scroll';
+            if (toolbarDebounceTimer) { clearTimeout(toolbarDebounceTimer); toolbarDebounceTimer = null; }
+            wizardWin.__unsocialSelectionData = data;
+            injectScrollStep(wizardWin, { isReconfigure, existingScrollCount, existingScrollSelector }).catch(() => {});
+            break;
+          }
+
+          case 'finish-scroll': {
+            step = 'done';
+            const selData = wizardWin.__unsocialSelectionData || {};
+            const scrollSelector = (data && data.scrollSelector) || null;
+            const scrollCount = (data && data.scrollCount) || 0;
+            const resolvedFeedName = selData.feedName || existingFeedName || deriveFeedName(targetUrl);
+            const profileData = buildProfileData(selData.items, resolvedFeedName, targetUrl);
+            const finalCookies = await getSiteCookies(targetUrl);
+            const usesLogin = typeof selData.usesLogin === 'boolean'
+              ? selData.usesLogin
+              : Boolean(userMarkedLogin !== null ? userMarkedLogin : existingUsesLogin);
+            const authCookieNames = usesLogin
+              ? (finalCookies.authLike.length > 0 ? finalCookies.authLike : finalCookies.nonNoise).map((c) => c.name)
+              : [];
+            const pageLogin = !wizardWin.isDestroyed() ? await detectLoginState(wizardWin.webContents) : { state: 'unknown' };
+            const isPhpBBLoggedIn = finalCookies.isPhpBBLoggedIn;
+            const isGuest = finalCookies.isGuest;
+            const loginState = (pageLogin.state === 'logged-in' || isPhpBBLoggedIn)
+              ? 'logged-in'
+              : (isGuest || pageLogin.state === 'logged-out')
+                ? 'logged-out'
+                : pageLogin.state;
+            finish(null, {
+              pageUrl: targetUrl,
+              selector: selData.selector,
+              feedName: resolvedFeedName,
+              scrollSelector,
+              scrollCount,
+              usesLogin,
+              authCookieNames,
+              loginState,
+              profileData,
+            });
+            break;
+          }
+
+          case 'cancel':
+            finish(new Error('Custom feed wizard was cancelled'));
+            break;
+        }
+      } catch (err) {
+        console.error('[Custom Wizard] IPC error:', err.message);
       }
     });
 
     wizardWin.on('closed', () => {
+      if (toolbarDebounceTimer) { clearTimeout(toolbarDebounceTimer); toolbarDebounceTimer = null; }
       finish(new Error('Custom feed wizard was closed'));
     });
 
-    // Spoof a real Chrome user agent to avoid bot-detection blocks
-    const chromeUA = getRealisticUserAgent();
-    wizardWin.webContents.session.setUserAgent(chromeUA);
-    wizardWin.webContents.setUserAgent(chromeUA);
+    // Spoof a real Chrome user agent on this window only
+    wizardWin.webContents.setUserAgent(getRealisticUserAgent());
 
     // When reconfiguring, open the feed's current URL directly so the user can edit URL or re-select items immediately
-    wizardWin.loadURL(isReconfigure ? siteUrl : origin);
+    wizardWin.loadURL(isReconfigure ? siteUrl : origin).catch(() => {});
   });
 }
 
@@ -643,14 +667,12 @@ async function scrapeCustomSiteHeadless(pageUrl, selector, feedName, scrollSelec
       },
     });
 
-    // Spoof user agent
-    const chromeUA = getRealisticUserAgent();
-    hidden.webContents.session.setUserAgent(chromeUA);
-    hidden.webContents.setUserAgent(chromeUA);
+    // Spoof user agent on this window only
+    hidden.webContents.setUserAgent(getRealisticUserAgent());
 
     try {
       await loadPage(hidden, pageUrl);
-      // Wait for dynamic content to render (6s for heavy SPAs like Meetup)
+      // Wait for dynamic content to render (6s for heavy SPAs)
       await sleep(6000);
 
       // Detect if Cloudflare security verification is active
@@ -664,8 +686,8 @@ async function scrapeCustomSiteHeadless(pageUrl, selector, feedName, scrollSelec
         throw err;
       }
 
-      // Perform scrolling if configured
-      const numScrolls = parseInt(scrollCount, 10) || 0;
+      // Perform scrolling if configured (capped at 30 scrolls to avoid runaway timeouts)
+      const numScrolls = Math.min(Math.max(parseInt(scrollCount, 10) || 0, 0), 30);
       if (numScrolls > 0) {
         for (let i = 0; i < numScrolls; i++) {
           await hidden.webContents.executeJavaScript(`
@@ -677,24 +699,26 @@ async function scrapeCustomSiteHeadless(pageUrl, selector, feedName, scrollSelec
               } else {
                 var prevY = window.scrollY;
                 window.scrollBy({ top: window.innerHeight || 800, behavior: 'smooth' });
-                // Fallback if window doesn't scroll (e.g. Angular Material md-content.main-wrapper)
                 if (window.scrollY === prevY && document.documentElement.scrollHeight <= window.innerHeight + 50) {
-                  var allEls = document.querySelectorAll('md-content, main, [class*="scroll" i], [class*="wrapper" i], [class*="content" i], div');
-                  var bestEl = null;
-                  var bestArea = 0;
-                  for (var j = 0; j < allEls.length; j++) {
-                    var el = allEls[j];
-                    if (el === document.body || el === document.documentElement) continue;
-                    if (el.scrollHeight > el.clientHeight + 50 && el.clientHeight > 200) {
-                      var style = window.getComputedStyle(el);
-                      if (style.overflowY === 'auto' || style.overflowY === 'scroll' || el.tagName === 'MD-CONTENT') {
+                  var bestEl = window.__unsocialCachedScroller;
+                  if (!bestEl || !bestEl.isConnected || bestEl.scrollHeight <= bestEl.clientHeight + 50) {
+                    var allEls = document.querySelectorAll('md-content, main, [class*="scroll" i], [class*="wrapper" i], [class*="content" i], div');
+                    bestEl = null;
+                    var bestArea = 0;
+                    for (var j = 0; j < allEls.length; j++) {
+                      var el = allEls[j];
+                      if (el === document.body || el === document.documentElement) continue;
+                      if (el.scrollHeight > el.clientHeight + 50 && el.clientHeight > 200) {
                         var area = el.clientWidth * el.clientHeight;
-                        if (area > bestArea) {
+                        if (area <= bestArea) continue;
+                        var style = window.getComputedStyle(el);
+                        if (style.overflowY === 'auto' || style.overflowY === 'scroll' || el.tagName === 'MD-CONTENT') {
                           bestArea = area;
                           bestEl = el;
                         }
                       }
                     }
+                    window.__unsocialCachedScroller = bestEl;
                   }
                   if (bestEl) {
                     bestEl.scrollBy({ top: bestEl.clientHeight || 800, behavior: 'smooth' });
@@ -706,15 +730,18 @@ async function scrapeCustomSiteHeadless(pageUrl, selector, feedName, scrollSelec
           // Wait between scrolls for lazy-loaded content to appear
           await sleep(2000);
         }
-        // Extra wait after all scrolls for final content to render
-        await sleep(2000);
       }
 
       const extractionResult = await hidden.webContents.executeJavaScript(`
         (function() {
-          var els = document.querySelectorAll(${JSON.stringify(selector)});
+          var els;
+          try {
+            els = document.querySelectorAll(${JSON.stringify(selector)});
+          } catch (e) {
+            return { items: [], hasPasswordInput: false, currentUrl: window.location.href || '', selectorError: e.message };
+          }
           var items = [];
-          els.forEach(function(el, i) {
+          els.forEach(function(el) {
             ${EXTRACT_ITEM_JS}
             items.push(item);
           });
@@ -805,18 +832,36 @@ async function scrapeCustomSiteHeadless(pageUrl, selector, feedName, scrollSelec
 
 function loadPage(win, url) {
   return new Promise((resolve, reject) => {
-    const timeout = setTimeout(() => reject(new Error('Timed out loading page')), 30000);
+    let settled = false;
+    const cleanup = () => {
+      clearTimeout(timeout);
+      if (!win.isDestroyed()) {
+        win.webContents.removeListener('did-finish-load', onFinish);
+        win.webContents.removeListener('did-fail-load', onFail);
+      }
+    };
+    const done = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (err) reject(err);
+      else resolve();
+    };
 
-    win.webContents.on('did-finish-load', () => {
-      clearTimeout(timeout);
-      resolve();
+    const timeout = setTimeout(() => done(new Error('Timed out loading page')), 30000);
+    const onFinish = () => done(null);
+    const onFail = (_e, code, desc, _url, isMainFrame) => {
+      if (!isMainFrame) return;
+      if (code === -3 || code === -2 || code === -30) return;
+      done(new Error(`Failed to load page: ${desc} (${code})`));
+    };
+
+    win.webContents.on('did-finish-load', onFinish);
+    win.webContents.on('did-fail-load', onFail);
+    win.loadURL(url).catch((err) => {
+      if (err && (err.code === 'ERR_ABORTED' || err.errno === -3 || err.code === 'ERR_FAILED' || err.errno === -2 || err.code === 'ERR_BLOCKED_BY_CSP' || err.errno === -30)) return;
+      done(new Error(`Failed to load page: ${err ? err.message : 'unknown error'}`));
     });
-    win.webContents.on('did-fail-load', (_e, code, desc, _url, isMainFrame) => {
-      if (!isMainFrame) return;  // Ignore sub-frame failures (ads, iframes, etc.)
-      clearTimeout(timeout);
-      reject(new Error(`Failed to load page: ${desc} (${code})`));
-    });
-    win.loadURL(url);
   });
 }
 
@@ -880,30 +925,33 @@ function buildProfileData(items, feedName, pageUrl) {
       ? formatMobilismTitle(rawTitle, itemAuthor)
       : rawTitle;
 
+    let parsedTimestamp = null;
+    if (item.date) {
+      // Strip IANA timezone annotations like [America/New_York] and "@" symbols
+      const cleaned = item.date
+        .replace(/\[.*?\]/g, '')
+        .replace(/^(?:Starts|Ends):\s*/i, '')
+        .replace(/\s*@\s*/g, ' ')
+        .replace(/\b(\d{1,2})(?:st|nd|rd|th)\b/gi, '$1')
+        .replace(/\s+[A-Z]{2,4}$/, '') // strip trailing timezone abbr like MT, EST if Date.parse chokes on it
+        .trim();
+      let d = new Date(cleaned);
+      if (isNaN(d.getTime())) {
+        d = new Date(item.date.replace(/\[.*?\]/g, '').replace(/\s*@\s*/g, ' ').trim());
+      }
+      if (!isNaN(d.getTime())) {
+        parsedTimestamp = d.toISOString();
+      }
+    }
+
     return {
       id: item.link || `${pageUrl}#item-${i}`,
       shortcode: `item-${i}`,
       title: formattedTitle,
       caption: item.text || formattedTitle || '(no title)',
       author: itemAuthor || undefined,
-      timestamp: (function () {
-        if (!item.date) return new Date().toISOString();
-        // Strip IANA timezone annotations like [America/Edmonton] and "@" symbols
-        var cleaned = item.date
-          .replace(/\[.*?\]/g, '')
-          .replace(/^(?:Starts|Ends):\s*/i, '')
-          .replace(/\s*@\s*/g, ' ')
-          .replace(/\b(\d{1,2})(?:st|nd|rd|th)\b/gi, '$1')
-          .replace(/\s+[A-Z]{2,4}$/, '') // strip trailing timezone abbr like MT, EST if Date.parse chokes on it
-          .trim();
-        var d = new Date(cleaned);
-        if (isNaN(d.getTime())) {
-          // Fallback: try parsing without stripping trailing tz
-          d = new Date(item.date.replace(/\[.*?\]/g, '').replace(/\s*@\s*/g, ' ').trim());
-        }
-        return isNaN(d.getTime()) ? new Date().toISOString() : d.toISOString();
-      })(),
-      timestampEstimated: !item.date,
+      timestamp: parsedTimestamp || new Date().toISOString(),
+      timestampEstimated: !parsedTimestamp,
       imageUrl: item.image || '',
       isVideo: false,
       videoUrl: null,
@@ -1422,7 +1470,7 @@ async function injectSelector(win, defaultUsesLogin = false, options = {}) {
             var currentClasses = Array.from(current.classList);
             var stableClasses = currentClasses.filter(function(cls) {
               return !/^(hover:|active:|focus:|focus-within:|group-hover:|group-focus:|disabled:|visited:|checked:|open:|sm:|md:|lg:|xl:|2xl:|xs:|dark:|motion-|aria-|data-\\[|ng-|post-\\d+|cat_|tribe_events_cat-|status-|has-|hentry$|type-)/.test(cls) &&
-                     !/--(featured|active|selected|current|first|last|odd|even| sticky)$/i.test(cls) &&
+                     !/--(featured|active|selected|current|first|last|odd|even|sticky)$/i.test(cls) &&
                      !/^(col|row|g-col|g-row|grid-col|flex-col|tribe-common-g-col|tribe-common-g-row)$/i.test(cls);
             });
 
@@ -1612,27 +1660,20 @@ async function injectSelector(win, defaultUsesLogin = false, options = {}) {
       }
 
       function clearHighlights() {
-        var oldContainer = document.getElementById('__unsocial_highlights_container');
-        if (oldContainer) oldContainer.remove();
-
         document.querySelectorAll('[data-__unsocial-highlight]').forEach(function(el) {
           el.style.outline = '';
           el.style.outlineOffset = '';
           delete el.dataset.__unsocialHighlight;
         });
-
-        // Also clear old-style highlights
-        document.querySelectorAll('[data-__unsocialhighlight]').forEach(function(el) {
-          el.style.outline = '';
-          el.style.outlineOffset = '';
-          delete el.dataset.__unsocialhighlight;
-        });
       }
 
-      // ── Mouse event handlers ──
+      // ── Mouse event handlers (skip redundant DOM scans when hovering same element) ──
+      var lastHoverTarget = null;
       function onMouseMove(e) {
         if (!selectorMode) return;
         var target = e.target;
+        if (target === lastHoverTarget) return;
+        lastHoverTarget = target;
 
         // Ignore our own toolbar
         if (target.closest('#__unsocial_toolbar') || target.id === '__unsocial_hover' || target.id === '__unsocial_spacer') return;
@@ -1886,7 +1927,7 @@ async function injectScrollStep(win, options = {}) {
             // Build a selector for this element
             if (current.id) return '#' + CSS.escape(current.id);
             var testId = current.getAttribute('data-testid');
-            if (testId) return current.tagName.toLowerCase() + '[data-testid="' + testId.replace(/"/g, '\\\\"') + '"]';
+            if (testId) return current.tagName.toLowerCase() + '[data-testid="' + testId.replace(/\\\\/g, '\\\\\\\\').replace(/"/g, '\\\\"') + '"]';
             if (current.classList.length > 0) {
               for (var i = 0; i < current.classList.length; i++) {
                 var sel = current.tagName.toLowerCase() + '.' + CSS.escape(current.classList[i]);
@@ -1983,7 +2024,10 @@ async function injectScrollStep(win, options = {}) {
         document.getElementById('__us_scroll_instructions').style.display = 'none';
         var selSpan = document.getElementById('__us_scroll_selected');
         selSpan.style.display = '';
-        selSpan.innerHTML = '✓ Scroll area: <b>' + sel.substring(0, 50) + '</b>';
+        selSpan.textContent = '✓ Scroll area: ';
+        var boldEl = document.createElement('b');
+        boldEl.textContent = sel.substring(0, 50);
+        selSpan.appendChild(boldEl);
       }
 
       document.addEventListener('mousemove', onMouseMove, true);

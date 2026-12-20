@@ -6,13 +6,13 @@
   // State
   let authToken = localStorage.getItem('unsocial_remote_token') || sessionStorage.getItem('unsocial_remote_token') || '';
   let activeWizardId = null;
-  let activeWizardData = null;
+  let wizardTapInFlight = false;
   let cachedFeeds = [];
   let cachedLogins = {};
   let feedSearchQuery = '';
   let activeCategory = 'All';
-  let editingFeedKey = null;
-  let reconfiguringFeedKey = null;
+  let editingFeedId = null;
+  let reconfiguringFeedId = null;
   let reconfigureCustomTarget = null;
 
   // DOM Elements
@@ -71,7 +71,6 @@
   const customStepUrl = document.getElementById('custom-step-url');
   const customStepInteractive = document.getElementById('custom-step-interactive');
   const studioScreenshot = document.getElementById('studio-screenshot');
-  const studioCanvasWrapper = document.getElementById('canvas-wrapper');
   const touchMarker = document.getElementById('touch-marker');
   const studioLoader = document.getElementById('studio-loader');
   const studioLoaderText = document.getElementById('studio-loader-text');
@@ -100,6 +99,16 @@
     return window.location.pathname.startsWith('/remote') ? `/remote${clean}` : clean;
   }
 
+  async function parseJsonSafe(res) {
+    const text = await res.text();
+    if (!text) return {};
+    try {
+      return JSON.parse(text);
+    } catch {
+      return { error: res.ok ? 'Invalid server response' : `HTTP error ${res.status}` };
+    }
+  }
+
   async function api(endpoint, options = {}) {
     const headers = {
       'Content-Type': 'application/json',
@@ -109,41 +118,38 @@
       headers['Authorization'] = `Bearer ${authToken}`;
     }
 
-    try {
-      const res = await fetch(resolveEndpoint(endpoint), {
-        credentials: 'same-origin',
-        ...options,
-        headers,
-      });
+    const res = await fetch(resolveEndpoint(endpoint), {
+      credentials: 'same-origin',
+      ...options,
+      headers,
+    });
 
-      if (res.status === 401) {
-        // Auth expired or invalid
-        showLogin(true);
-        const err = new Error('Unauthorized');
-        err.status = 401;
-        throw err;
-      }
-
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || `HTTP error ${res.status}`);
-      }
-      return data;
-    } catch (err) {
+    if (res.status === 401) {
+      // Auth expired or invalid
+      showLogin(true);
+      const err = new Error('Unauthorized');
+      err.status = 401;
       throw err;
     }
+
+    const data = await parseJsonSafe(res);
+    if (!res.ok) {
+      throw new Error(data.error || `HTTP error ${res.status}`);
+    }
+    return data;
   }
 
   // ── Toast Notifications ───────────────────────────────────────────────────
   let toastTimer = null;
   function showToast(msg, duration = 3000) {
+    const ms = typeof duration === 'number' && Number.isFinite(duration) && duration > 0 ? duration : 3000;
     if (toastTimer) clearTimeout(toastTimer);
     toastEl.textContent = msg;
     toastEl.style.display = 'block';
     toastTimer = setTimeout(() => {
       toastEl.style.display = 'none';
       toastTimer = null;
-    }, duration);
+    }, ms);
   }
 
   // ── View Transitions ──────────────────────────────────────────────────────
@@ -161,11 +167,14 @@
     viewMain.style.display = 'none';
   }
 
-  function showMain() {
+  async function showMain() {
     viewLogin.style.display = 'none';
     viewMain.style.display = 'flex';
-    loadPlatforms();
-    loadFeeds();
+    await Promise.all([
+      loadPlatforms({ skipRender: true }),
+      loadFeeds({ skipRender: true }),
+    ]);
+    renderFeedsList();
   }
 
   // ── Password Visibility Toggle ────────────────────────────────────────────
@@ -200,7 +209,7 @@
         body: JSON.stringify({ username, password, rememberMe }),
       });
 
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok || !data.success) {
         throw new Error(data.error || 'Login failed');
       }
@@ -227,6 +236,19 @@
   });
 
   btnLogout.addEventListener('click', async () => {
+    if (activeWizardId) {
+      const wizId = activeWizardId;
+      activeWizardId = null;
+      try {
+        await api('/api/custom-wizard/cancel', {
+          method: 'POST',
+          body: JSON.stringify({ wizardId: wizId }),
+        });
+      } catch (_) {}
+      clearCustomReconfigureState();
+      if (customStepInteractive) customStepInteractive.style.display = 'none';
+      if (customStepUrl) customStepUrl.style.display = 'block';
+    }
     try {
       await api('/api/logout', { method: 'POST' });
     } catch (_) {}
@@ -288,7 +310,7 @@
   });
 
   // ── Load Platform Statuses ────────────────────────────────────────────────
-  async function loadPlatforms() {
+  async function loadPlatforms({ skipRender = false } = {}) {
     try {
       const data = await api('/api/platforms');
       const logins = data.logins || {};
@@ -308,27 +330,29 @@
         if (el) {
           if (logins[platform]) {
             el.classList.add('is-logged-in');
-            el.title = `${platform}: Logged in on Mac Mini`;
+            el.title = `${platform}: Logged in on host`;
           } else {
             el.classList.remove('is-logged-in');
-            el.title = `${platform}: Not logged in on Mac Mini`;
+            el.title = `${platform}: Not logged in on host`;
           }
         }
       }
-      if (cachedFeeds.length > 0) {
+      if (!skipRender && cachedFeeds.length > 0) {
         renderFeedsList();
       }
     } catch (_) {}
   }
 
   // ── Load Feeds List ───────────────────────────────────────────────────────
-  async function loadFeeds() {
+  async function loadFeeds({ skipRender = false } = {}) {
     try {
       const data = await api('/api/feeds');
       cachedFeeds = data.feeds || [];
       feedsCountBadge.textContent = cachedFeeds.length;
 
-      renderFeedsList();
+      if (!skipRender) {
+        renderFeedsList();
+      }
     } catch (err) {
       console.error('Failed to load feeds:', err);
     }
@@ -400,7 +424,8 @@
 
   function feedHasIssue(feed) {
     const plat = feed.platform || 'instagram';
-    const lastCheckedMs = feed.lastChecked ? new Date(feed.lastChecked).getTime() : 0;
+    const parsedLastChecked = feed.lastChecked ? new Date(feed.lastChecked).getTime() : 0;
+    const lastCheckedMs = Number.isNaN(parsedLastChecked) ? 0 : parsedLastChecked;
     const staleThresholdMs = feed.boosted ? 2 * 60 * 60 * 1000 : 6 * 60 * 60 * 1000;
     const isStale = (Date.now() - lastCheckedMs) > staleThresholdMs;
     const hasError = Boolean(feed.hasErrorNotification);
@@ -426,9 +451,12 @@
       feedsListContainer.innerHTML = `
         <div class="card" style="text-align: center; padding: 32px 16px;">
           <p style="color: var(--text-muted); margin-bottom: 12px;">No feeds yet.</p>
-          <button type="button" class="btn btn-primary btn-sm" onclick="document.querySelector('[data-tab=\\'tab-add\\']').click()">+ Add Your First Feed</button>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-empty-add-first">+ Add Your First Feed</button>
         </div>
       `;
+      feedsListContainer.querySelector('#btn-empty-add-first')?.addEventListener('click', () => {
+        document.querySelector('[data-tab="tab-add"]')?.click();
+      });
       return;
     }
 
@@ -446,16 +474,19 @@
       return u.includes(query) || a.includes(query) || p.includes(query) || fk.includes(query) || url.includes(query) || fullUrl.includes(query);
     }) : feeds;
 
-    // 2. Group by category
+    // 2. Group by category and precompute issue flag once per feed
     const groups = {};
+    const hasIssueByFeed = new Map();
+    const issueFeeds = [];
     const groupOrder = ['Telegram', 'Reddit', 'Calendar', 'Instagram', 'Twitter', 'Facebook', 'LinkedIn', 'Custom', 'Text'];
     for (const feed of searchedFeeds) {
       const cat = getFeedCategory(feed);
       if (!groups[cat]) groups[cat] = [];
       groups[cat].push(feed);
+      const hasIssue = feedHasIssue(feed);
+      hasIssueByFeed.set(feed, hasIssue);
+      if (hasIssue) issueFeeds.push(feed);
     }
-
-    const issueFeeds = searchedFeeds.filter((feed) => feedHasIssue(feed));
 
     const orderedCategories = groupOrder.filter((c) => groups[c]);
     for (const cat of Object.keys(groups)) {
@@ -469,7 +500,7 @@
 
     // 3. Render Category Tabs
     if (feedCategoryTabs) {
-      feedCategoryTabs.innerHTML = '';
+      const tabsFragment = document.createDocumentFragment();
 
       // "All" Tab
       const allTab = document.createElement('button');
@@ -483,7 +514,7 @@
         activeCategory = 'All';
         renderFeedsList();
       });
-      feedCategoryTabs.appendChild(allTab);
+      tabsFragment.appendChild(allTab);
 
       // Specific Category Tabs
       for (const cat of orderedCategories) {
@@ -491,14 +522,14 @@
         tab.type = 'button';
         tab.className = 'feed-category-tab' + (cat === activeCategory ? ' is-active' : '');
         tab.innerHTML = `
-          <span class="feed-tab-label">${cat}</span>
+          <span class="feed-tab-label">${escapeHtml(cat)}</span>
           <span class="feed-tab-count">${groups[cat].length}</span>
         `;
         tab.addEventListener('click', () => {
           activeCategory = cat;
           renderFeedsList();
         });
-        feedCategoryTabs.appendChild(tab);
+        tabsFragment.appendChild(tab);
       }
 
       // "Issues" Tab at the end — only shown when there are feeds with issues
@@ -514,8 +545,11 @@
           activeCategory = 'Issues';
           renderFeedsList();
         });
-        feedCategoryTabs.appendChild(issuesTab);
+        tabsFragment.appendChild(issuesTab);
       }
+
+      feedCategoryTabs.innerHTML = '';
+      feedCategoryTabs.appendChild(tabsFragment);
     }
 
     // 4. If query provided but 0 results found
@@ -556,21 +590,25 @@
 
     feedsListContainer.innerHTML = feedsToShow.map((feed) => {
       const plat = feed.platform || 'instagram';
-      const feedKey = (feed.feedKey || feed.username).replace(/\//g, '-');
-      const alias = feed.alias || feed.username;
+      const usernameStr = String(feed.username || '');
+      const feedKey = String(feed.feedKey || usernameStr).replace(/\//g, '-');
+      const feedIdentity = `${plat}:${usernameStr}`;
+      const domId = `${plat}-${feedKey}`.replace(/[^a-zA-Z0-9_-]/g, '_');
+      const alias = feed.alias || usernameStr;
       const count = typeof feed.postCount === 'number' ? feed.postCount : 0;
-      const lastChecked = feed.lastChecked
-        ? new Date(feed.lastChecked).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      const parsedLastCheckedDate = feed.lastChecked ? new Date(feed.lastChecked) : null;
+      const lastChecked = parsedLastCheckedDate && !Number.isNaN(parsedLastCheckedDate.getTime())
+        ? parsedLastCheckedDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
         : 'Never';
       const currentKeywords = (Array.isArray(feed.filterKeywords) ? feed.filterKeywords : []).join(', ');
-      const isEditing = editingFeedKey === feedKey;
-      const isReconfiguring = reconfiguringFeedKey === feedKey;
+      const isEditing = editingFeedId === feedIdentity;
+      const isReconfiguring = reconfiguringFeedId === feedIdentity;
       const customNeedsRelogin = plat === 'custom' && Boolean(feed.loginError || feed.loginPaused || (feed.usesLogin && feed.loggedIn === false));
-      const hasIssue = feedHasIssue(feed);
+      const hasIssue = Boolean(hasIssueByFeed.get(feed));
 
       if (isEditing) {
         return `
-          <div class="feed-item-card is-editing" data-username="${escapeHtml(feed.username)}" data-platform="${escapeHtml(plat)}" data-feedkey="${escapeHtml(feedKey)}">
+          <div class="feed-item-card is-editing" data-username="${escapeHtml(usernameStr)}" data-platform="${escapeHtml(plat)}" data-feedkey="${escapeHtml(feedKey)}" data-domid="${escapeHtml(domId)}">
             <div class="feed-item-top">
               <div class="feed-item-info">
                 <div class="feed-platform-icon ${escapeHtml(plat)}">
@@ -578,26 +616,26 @@
                 </div>
                 <div class="feed-name-block">
                   <div class="feed-alias">Editing: ${escapeHtml(alias)}</div>
-                  <div class="feed-handle">${plat === 'reddit' ? 'r/' : (plat === 'custom' || plat === 'calendar' || plat === 'txt') ? '' : '@'}${escapeHtml(feed.username)}</div>
+                  <div class="feed-handle">${plat === 'reddit' ? 'r/' : (plat === 'custom' || plat === 'calendar' || plat === 'txt') ? '' : '@'}${escapeHtml(usernameStr)}</div>
                 </div>
               </div>
             </div>
 
             <div class="feed-edit-container">
               <div class="feed-edit-row">
-                <label class="feed-edit-label" for="rename-input-${escapeHtml(feedKey)}">Feed Name</label>
-                <input type="text" id="rename-input-${escapeHtml(feedKey)}" class="input-field rename-input" value="${escapeHtml(alias)}" placeholder="Feed alias" />
+                <label class="feed-edit-label" for="rename-input-${domId}">Feed Name</label>
+                <input type="text" id="rename-input-${domId}" class="input-field rename-input" value="${escapeHtml(alias)}" placeholder="Feed alias" />
                 <span class="feed-edit-hint">Renaming updates the feed title and automatically changes the feed URL key.</span>
               </div>
               <div class="feed-edit-row">
-                <label class="feed-edit-label" for="filter-input-${escapeHtml(feedKey)}">Exclude Titles Containing (optional)</label>
-                <input type="text" id="filter-input-${escapeHtml(feedKey)}" class="input-field feed-filter-input" value="${escapeHtml(currentKeywords)}" placeholder="e.g. sponsor, giveaway (comma-separated)" />
+                <label class="feed-edit-label" for="filter-input-${domId}">Exclude Titles Containing (optional)</label>
+                <input type="text" id="filter-input-${domId}" class="input-field feed-filter-input" value="${escapeHtml(currentKeywords)}" placeholder="e.g. sponsor, giveaway (comma-separated)" />
                 <span class="feed-edit-hint">Articles with titles containing these words or phrases will be excluded from the generated RSS.</span>
               </div>
               ${plat === 'custom' ? `
               <div class="feed-edit-row">
                 <label class="feed-edit-label" style="display:flex;align-items:center;gap:6px;cursor:pointer;">
-                  <input type="checkbox" id="uses-login-input-${escapeHtml(feedKey)}" ${feed.usesLogin ? 'checked' : ''} />
+                  <input type="checkbox" id="uses-login-input-${domId}" ${feed.usesLogin ? 'checked' : ''} />
                   <span>🔐 Uses login credentials (track login status & alert if re-login is needed)</span>
                 </label>
               </div>
@@ -617,7 +655,7 @@
       if (isReconfiguring) {
         const sourceUrl = feed.fullUrl || feed.url || '';
         return `
-          <div class="feed-item-card is-editing is-reconfiguring" data-username="${escapeHtml(feed.username)}" data-platform="${escapeHtml(plat)}" data-feedkey="${escapeHtml(feedKey)}">
+          <div class="feed-item-card is-editing is-reconfiguring" data-username="${escapeHtml(usernameStr)}" data-platform="${escapeHtml(plat)}" data-feedkey="${escapeHtml(feedKey)}" data-domid="${escapeHtml(domId)}">
             <div class="feed-item-top">
               <div class="feed-item-info">
                 <div class="feed-platform-icon ${escapeHtml(plat)}">
@@ -632,18 +670,18 @@
 
             <div class="feed-edit-container">
               <div class="feed-edit-row">
-                <label class="feed-edit-label" for="reconfig-url-${escapeHtml(feedKey)}">Source URL or Handle</label>
-                <input type="text" id="reconfig-url-${escapeHtml(feedKey)}" class="input-field reconfig-url-input" value="${escapeHtml(sourceUrl)}" placeholder="https://..." spellcheck="false" />
+                <label class="feed-edit-label" for="reconfig-url-${domId}">Source URL or Handle</label>
+                <input type="text" id="reconfig-url-${domId}" class="input-field reconfig-url-input" value="${escapeHtml(sourceUrl)}" placeholder="https://..." spellcheck="false" />
                 <span class="feed-edit-hint">Modify the URL or handle and re-scrape in place without changing your RSS feed link.</span>
               </div>
               <div class="feed-edit-row">
-                <label class="feed-edit-label" for="reconfig-alias-${escapeHtml(feedKey)}">Feed Title / Alias (optional)</label>
-                <input type="text" id="reconfig-alias-${escapeHtml(feedKey)}" class="input-field reconfig-alias-input" value="${escapeHtml(alias)}" placeholder="Keep current name" />
+                <label class="feed-edit-label" for="reconfig-alias-${domId}">Feed Title / Alias (optional)</label>
+                <input type="text" id="reconfig-alias-${domId}" class="input-field reconfig-alias-input" value="${escapeHtml(alias)}" placeholder="Keep current name" />
               </div>
               ${plat === 'reddit' ? `
               <div class="feed-edit-row">
                 <label class="feed-edit-label" style="display:flex;align-items:center;gap:6px;cursor:pointer;">
-                  <input type="checkbox" id="reconfig-direct-link-${escapeHtml(feedKey)}" ${feed.directExternalLink ? 'checked' : ''} />
+                  <input type="checkbox" id="reconfig-direct-link-${domId}" ${feed.directExternalLink ? 'checked' : ''} />
                   <span>▶ Direct Media Link (open external video/link directly)</span>
                 </label>
               </div>
@@ -662,7 +700,7 @@
 
       const customStatusMeta = plat === 'custom'
         ? customNeedsRelogin
-          ? `<span class="badge-filter" title="${escapeHtml(feed.lastError || 'Re-login needed on desktop app')}">⚠️ Re-login Needed</span>`
+          ? `<span class="badge-warning" title="${escapeHtml(feed.lastError || 'Re-login needed on desktop app')}">⚠️ Re-login Needed</span>`
           : feed.usesLogin
             ? feed.loggedIn === true
               ? `<span class="badge badge-success" title="Using authenticated login session">🔐 Logged In</span>`
@@ -671,7 +709,7 @@
         : '';
 
       return `
-        <div class="feed-item-card${hasIssue ? ' feed-has-issue' : ''}" data-username="${escapeHtml(feed.username)}" data-platform="${escapeHtml(plat)}" data-feedkey="${escapeHtml(feedKey)}">
+        <div class="feed-item-card${hasIssue ? ' feed-has-issue' : ''}" data-username="${escapeHtml(usernameStr)}" data-platform="${escapeHtml(plat)}" data-feedkey="${escapeHtml(feedKey)}" data-domid="${escapeHtml(domId)}">
           <div class="feed-item-top">
             <div class="feed-item-info">
               <div class="feed-platform-icon ${escapeHtml(plat)}">
@@ -679,7 +717,7 @@
               </div>
               <div class="feed-name-block">
                 <div class="feed-alias">${escapeHtml(alias)}</div>
-                <div class="feed-handle">${plat === 'reddit' ? 'r/' : (plat === 'custom' || plat === 'calendar' || plat === 'txt') ? '' : '@'}${escapeHtml(feed.username)}</div>
+                <div class="feed-handle">${plat === 'reddit' ? 'r/' : (plat === 'custom' || plat === 'calendar' || plat === 'txt') ? '' : '@'}${escapeHtml(usernameStr)}</div>
               </div>
             </div>
             <span class="badge ${count > 0 ? 'badge-success' : ''}">${count} ${plat === 'calendar' ? 'events' : 'items'}</span>
@@ -691,7 +729,7 @@
           </div>
 
           <div class="feed-item-meta">
-            <span>Checked: ${lastChecked}</span>
+            <span>Checked: ${escapeHtml(lastChecked)}</span>
             <span>Type: ${escapeHtml(plat)}</span>
             ${customStatusMeta}
             ${feed.filterKeywords && feed.filterKeywords.length > 0 ? `<span class="badge-filter" title="Excluded keywords: ${escapeHtml(currentKeywords)}">Filtered (${feed.filterKeywords.length})</span>` : ''}
@@ -701,18 +739,18 @@
             <button type="button" class="btn btn-outline btn-sm btn-copy-feed" data-url="${escapeHtml(feed.rssUrl || '')}">
               📋 Copy RSS
             </button>
-            <button type="button" class="btn btn-outline btn-sm btn-rename-feed" data-feedkey="${escapeHtml(feedKey)}" title="Rename feed and auto-update URL">
+            <button type="button" class="btn btn-outline btn-sm btn-rename-feed" data-feedid="${escapeHtml(feedIdentity)}" data-domid="${escapeHtml(domId)}" title="Rename feed and auto-update URL">
               ✏️ Rename
             </button>
-            <button type="button" class="btn btn-outline btn-sm btn-reconfigure-feed" data-username="${escapeHtml(feed.username)}" data-platform="${escapeHtml(plat)}" data-feedkey="${escapeHtml(feedKey)}" title="Re-do setup (edit URL or items)">
+            <button type="button" class="btn btn-outline btn-sm btn-reconfigure-feed" data-username="${escapeHtml(usernameStr)}" data-platform="${escapeHtml(plat)}" data-feedid="${escapeHtml(feedIdentity)}" data-domid="${escapeHtml(domId)}" title="Re-do setup (edit URL or items)">
               ⚙️ Setup
             </button>
             ${(plat === 'custom' && customNeedsRelogin) ? `
-            <button type="button" class="btn btn-outline btn-sm btn-confirm-custom-login" data-username="${escapeHtml(feed.username)}" title="Manually confirm login and refresh feed">
+            <button type="button" class="btn btn-outline btn-sm btn-confirm-custom-login" data-username="${escapeHtml(usernameStr)}" title="Manually confirm login and refresh feed">
               ✓ Confirm Logged In
             </button>
             ` : ''}
-            <button type="button" class="btn btn-outline btn-sm btn-refresh-feed" data-username="${escapeHtml(feed.username)}" data-platform="${escapeHtml(plat)}">
+            <button type="button" class="btn btn-outline btn-sm btn-refresh-feed" data-username="${escapeHtml(usernameStr)}" data-platform="${escapeHtml(plat)}">
               ↻ Refresh
             </button>
           </div>
@@ -773,13 +811,13 @@
             body: JSON.stringify({ username }),
           });
           if (res?.refreshError) {
-            showToast(`Marked logged in, but refresh failed: ${res.refreshError}`, 'error');
+            showToast(`Marked logged in, but refresh failed: ${res.refreshError}`, 4500);
           } else {
-            showToast(`Confirmed login for @${username}!`, 'success');
+            showToast(`Confirmed login for @${username}!`);
           }
           await loadFeeds();
         } catch (err) {
-          showToast(`Confirm failed: ${err.message}`, 'error');
+          showToast(`Confirm failed: ${err.message}`, 4500);
           btn.disabled = false;
           btn.textContent = '✓ Confirm Logged In';
         }
@@ -789,11 +827,12 @@
     // 3. Rename Feed actions (open editing mode)
     feedsListContainer.querySelectorAll('.btn-rename-feed').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const feedKey = btn.dataset.feedkey;
-        reconfiguringFeedKey = null;
-        editingFeedKey = feedKey;
+        const feedId = btn.dataset.feedid;
+        const domId = btn.dataset.domid;
+        reconfiguringFeedId = null;
+        editingFeedId = feedId;
         renderFeedsList();
-        const input = document.getElementById(`rename-input-${feedKey}`);
+        const input = document.getElementById(`rename-input-${domId}`);
         if (input) {
           input.focus();
           input.select();
@@ -806,7 +845,8 @@
       btn.addEventListener('click', () => {
         const username = btn.dataset.username;
         const platform = btn.dataset.platform;
-        const feedKey = btn.dataset.feedkey;
+        const feedId = btn.dataset.feedid;
+        const domId = btn.dataset.domid;
         const feed = cachedFeeds.find(
           (f) => f.username === username && (f.platform || 'instagram') === platform
         );
@@ -817,10 +857,10 @@
           return;
         }
 
-        editingFeedKey = null;
-        reconfiguringFeedKey = feedKey;
+        editingFeedId = null;
+        reconfiguringFeedId = feedId;
         renderFeedsList();
-        const urlInput = document.getElementById(`reconfig-url-${feedKey}`);
+        const urlInput = document.getElementById(`reconfig-url-${domId}`);
         if (urlInput) {
           urlInput.focus();
           urlInput.select();
@@ -831,12 +871,12 @@
     // 4. Editing card actions (Save / Cancel for Rename)
     const editingCard = feedsListContainer.querySelector('.feed-item-card.is-editing:not(.is-reconfiguring)');
     if (editingCard) {
-      const feedKey = editingCard.dataset.feedkey;
+      const domId = editingCard.dataset.domid;
       const username = editingCard.dataset.username;
       const platform = editingCard.dataset.platform;
-      const renameInput = document.getElementById(`rename-input-${feedKey}`);
-      const filterInput = document.getElementById(`filter-input-${feedKey}`);
-      const usesLoginInput = document.getElementById(`uses-login-input-${feedKey}`);
+      const renameInput = document.getElementById(`rename-input-${domId}`);
+      const filterInput = document.getElementById(`filter-input-${domId}`);
+      const usesLoginInput = document.getElementById(`uses-login-input-${domId}`);
       const btnSave = editingCard.querySelector('.btn-save-rename');
       const btnCancel = editingCard.querySelector('.btn-cancel-rename');
 
@@ -869,7 +909,7 @@
             }),
           });
 
-          editingFeedKey = null;
+          editingFeedId = null;
           showToast('Feed renamed! Feed URL updated.');
           if (res && res.feeds) {
             cachedFeeds = res.feeds;
@@ -896,7 +936,7 @@
 
       if (btnCancel) {
         btnCancel.addEventListener('click', () => {
-          editingFeedKey = null;
+          editingFeedId = null;
           renderFeedsList();
         });
       }
@@ -907,7 +947,7 @@
           doSave();
         } else if (e.key === 'Escape') {
           e.preventDefault();
-          editingFeedKey = null;
+          editingFeedId = null;
           renderFeedsList();
         }
       };
@@ -919,12 +959,12 @@
     // 5. Reconfiguring card actions (Save / Cancel for Re-do Setup)
     const reconfigCard = feedsListContainer.querySelector('.feed-item-card.is-reconfiguring');
     if (reconfigCard) {
-      const feedKey = reconfigCard.dataset.feedkey;
+      const domId = reconfigCard.dataset.domid;
       const username = reconfigCard.dataset.username;
       const platform = reconfigCard.dataset.platform;
-      const urlInput = document.getElementById(`reconfig-url-${feedKey}`);
-      const aliasInput = document.getElementById(`reconfig-alias-${feedKey}`);
-      const directLinkInput = document.getElementById(`reconfig-direct-link-${feedKey}`);
+      const urlInput = document.getElementById(`reconfig-url-${domId}`);
+      const aliasInput = document.getElementById(`reconfig-alias-${domId}`);
+      const directLinkInput = document.getElementById(`reconfig-direct-link-${domId}`);
       const btnSave = reconfigCard.querySelector('.btn-save-reconfigure');
       const btnCancel = reconfigCard.querySelector('.btn-cancel-reconfigure');
 
@@ -963,7 +1003,7 @@
             method: 'POST',
             body: JSON.stringify(payload),
           });
-          reconfiguringFeedKey = null;
+          reconfiguringFeedId = null;
           showToast('Feed setup updated!');
           await loadFeeds();
         } catch (err) {
@@ -981,7 +1021,7 @@
       if (btnSave) btnSave.addEventListener('click', doSaveReconfig);
       if (btnCancel) {
         btnCancel.addEventListener('click', () => {
-          reconfiguringFeedKey = null;
+          reconfiguringFeedId = null;
           renderFeedsList();
         });
       }
@@ -992,7 +1032,7 @@
           doSaveReconfig();
         } else if (e.key === 'Escape') {
           e.preventDefault();
-          reconfiguringFeedKey = null;
+          reconfiguringFeedId = null;
           renderFeedsList();
         }
       };
@@ -1059,8 +1099,8 @@
 
   // ── Calendar Builder Logic ────────────────────────────────────────────────
   const formCalendarAdd = document.getElementById('form-calendar-add');
-  const calendarUrlInput = document.getElementById('calendar-url-input');
-  const calendarCustomAlias = document.getElementById('calendar-custom-alias');
+  const calendarUrlInput = document.getElementById('remote-calendar-url');
+  const calendarCustomAlias = document.getElementById('remote-calendar-alias');
   const calendarBuilderStatus = document.getElementById('calendar-builder-status');
 
   if (formCalendarAdd) {
@@ -1146,9 +1186,14 @@
   setupPills(redditSubTimePills);
 
   setupPills(redditSearchSortPills, (active) => {
-    const isTop = active.dataset.sort === 'top';
-    redditSearchTimeGroup.style.display = isTop ? 'block' : 'none';
+    const needsTime = active.dataset.sort === 'top' || active.dataset.sort === 'relevance';
+    redditSearchTimeGroup.style.display = needsTime ? 'block' : 'none';
   });
+  // Sync initial timeframe visibility with the default active search sort pill
+  if (redditSearchTimeGroup) {
+    const initialSearchSort = document.querySelector('#reddit-search-sort-pills .pill.active')?.dataset.sort || 'relevance';
+    redditSearchTimeGroup.style.display = (initialSearchSort === 'top' || initialSearchSort === 'relevance') ? 'block' : 'none';
+  }
 
   setupPills(redditSearchTimePills);
   setupPills(redditUserSortPills);
@@ -1173,23 +1218,28 @@
       const sort = document.querySelector('#reddit-sub-sort-pills .pill.active')?.dataset.sort || 'hot';
       const time = document.querySelector('#reddit-sub-timeframe-pills .pill.active')?.dataset.time || 'day';
 
-      targetUrl = `https://www.reddit.com/r/${sub}/${sort}/`;
+      targetUrl = `https://www.reddit.com/r/${encodeURIComponent(sub)}/${sort}/`;
       if (sort === 'top') {
         targetUrl += `?t=${time}`;
       }
       if (!alias) alias = `r/${sub}`;
     } else if (rType === 'search') {
-      const sub = document.getElementById('reddit-search-sub').value.trim().replace(/^r\//i, '') || 'all';
+      const rawSub = document.getElementById('reddit-search-sub').value.trim().replace(/^r\//i, '');
+      const sub = rawSub && rawSub.toLowerCase() !== 'all' ? rawSub : '';
       const q = document.getElementById('reddit-search-query').value.trim();
       if (!q) {
         alert('Please enter a search query');
         return;
       }
       const sort = document.querySelector('#reddit-search-sort-pills .pill.active')?.dataset.sort || 'relevance';
+      const needsTime = sort === 'top' || sort === 'relevance';
       const time = document.querySelector('#reddit-search-timeframe-pills .pill.active')?.dataset.time || 'all';
+      const timeParam = needsTime ? `&t=${time}` : '';
 
-      targetUrl = `https://www.reddit.com/r/${sub}/search/?q=${encodeURIComponent(q)}&sort=${sort}&t=${time}`;
-      if (!alias) alias = `Search: ${q}`;
+      targetUrl = sub
+        ? `https://www.reddit.com/r/${encodeURIComponent(sub)}/search/?q=${encodeURIComponent(q)}&restrict_sr=1&sort=${sort}${timeParam}`
+        : `https://www.reddit.com/search/?q=${encodeURIComponent(q)}&sort=${sort}${timeParam}`;
+      if (!alias) alias = sub ? `r/${sub}: ${q}` : `Search: ${q}`;
     } else if (rType === 'user') {
       const u = document.getElementById('reddit-user-name').value.trim().replace(/^(?:u|user)\//i, '');
       if (!u) {
@@ -1197,7 +1247,7 @@
         return;
       }
       const sort = document.querySelector('#reddit-user-sort-pills .pill.active')?.dataset.sort || 'new';
-      targetUrl = `https://www.reddit.com/user/${u}/submitted/?sort=${sort}`;
+      targetUrl = `https://www.reddit.com/user/${encodeURIComponent(u)}/submitted/?sort=${sort}`;
       if (!alias) alias = `u/${u}`;
     } else {
       targetUrl = document.getElementById('reddit-direct-url').value.trim();
@@ -1207,10 +1257,10 @@
       }
     }
 
-    const flairRaw = document.getElementById('reddit-flair-input').value.trim();
+    const flairRaw = rType === 'subreddit' ? document.getElementById('reddit-flair-input').value.trim() : '';
     const flairs = flairRaw ? flairRaw.split(',').map((s) => s.trim()).filter(Boolean) : [];
 
-    const kwRaw = document.getElementById('reddit-keyword-input').value.trim();
+    const kwRaw = rType === 'subreddit' ? document.getElementById('reddit-keyword-input').value.trim() : '';
     const filterKeywords = kwRaw ? kwRaw.split(',').map((s) => s.trim()).filter(Boolean) : [];
 
     const btnText = btnSubmitReddit.querySelector('span:first-child');
@@ -1311,7 +1361,6 @@
       });
 
       activeWizardId = res.wizardId;
-      activeWizardData = res;
 
       // Render step B
       studioPageTitle.textContent = res.pageTitle || 'Custom Site';
@@ -1354,14 +1403,15 @@
 
   // Handle tap on the visual screenshot
   studioScreenshot.addEventListener('click', async (e) => {
-    if (!activeWizardId) return;
+    if (!activeWizardId || wizardTapInFlight) return;
 
     const rect = studioScreenshot.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
     const clickX = e.clientX - rect.left;
     const clickY = e.clientY - rect.top;
 
-    const percentX = clickX / rect.width;
-    const percentY = clickY / rect.height;
+    const percentX = Math.max(0, Math.min(1, clickX / rect.width));
+    const percentY = Math.max(0, Math.min(1, clickY / rect.height));
 
     // Show touch marker ripple
     touchMarker.style.left = `${clickX}px`;
@@ -1369,6 +1419,7 @@
     touchMarker.style.display = 'block';
 
     // Show loader
+    wizardTapInFlight = true;
     studioLoaderText.textContent = 'Analyzing repeating element…';
     studioLoader.style.display = 'flex';
 
@@ -1391,6 +1442,7 @@
     } catch (err) {
       showToast(`Selection error: ${err.message}`);
     } finally {
+      wizardTapInFlight = false;
       studioLoader.style.display = 'none';
     }
   });
@@ -1438,7 +1490,7 @@
       <div class="preview-item">
         <div class="preview-item-title">${i + 1}. ${escapeHtml(item.title || '(No title)')}</div>
         <div class="preview-item-meta">
-          <span>${item.date ? escapeHtml(item.date.slice(0, 10)) : 'No date'}</span>
+          <span>${typeof item.date === 'string' && item.date ? escapeHtml(item.date.slice(0, 10)) : 'No date'}</span>
           <span>${item.link ? '🔗 Has link' : ''}</span>
         </div>
       </div>
@@ -1496,7 +1548,7 @@
     spinner.style.display = 'inline-block';
 
     try {
-      const res = await api('/api/custom-wizard/confirm', {
+      await api('/api/custom-wizard/confirm', {
         method: 'POST',
         body: JSON.stringify({
           wizardId: activeWizardId,
@@ -1506,7 +1558,6 @@
       });
 
       activeWizardId = null;
-      activeWizardData = null;
       clearCustomReconfigureState();
 
       // Reset studio view
@@ -1516,9 +1567,8 @@
 
       showToast(isReconfiguring ? 'Custom feed setup updated!' : 'Custom feed created successfully!');
 
-      // Switch to Feeds tab
-      document.querySelector('[data-tab="tab-feeds"]').click();
-      loadFeeds();
+      // Switch to Feeds tab (its click handler reloads feeds)
+      document.querySelector('[data-tab="tab-feeds"]')?.click();
     } catch (err) {
       showToast(`Failed to ${isReconfiguring ? 'update' : 'create'} feed: ${err.message}`);
     } finally {
@@ -1538,7 +1588,6 @@
       } catch (_) {}
     }
     activeWizardId = null;
-    activeWizardData = null;
     clearCustomReconfigureState();
     customStepInteractive.style.display = 'none';
     customStepUrl.style.display = 'block';

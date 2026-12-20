@@ -3,8 +3,8 @@ const { getRealisticUserAgent } = require('./user-agent');
 
 /**
  * Normalize a Twitter/X username or profile URL down to a clean handle.
- * Handles inputs like "Returnofminx", "@Returnofminx",
- * "https://x.com/Returnofminx", or "https://x.com/Returnofminx/all".
+ * Handles inputs like "exampleuser", "@exampleuser",
+ * "https://x.com/exampleuser", or "https://x.com/exampleuser/all".
  */
 function normalizeTwitterUsername(username) {
   return String(username || '')
@@ -30,8 +30,11 @@ function getTwitterProfileUrl(username) {
  * Chromium with the user's authenticated session, waits for JS to render,
  * then extracts tweets from the DOM and any embedded JSON.
  */
-async function scrapeTwitterProfile(username, _cookieString) {
+async function scrapeTwitterProfile(username) {
   const cleanUsername = normalizeTwitterUsername(username);
+  if (!cleanUsername) {
+    throw new Error('Invalid Twitter/X username');
+  }
   const profileUrl = getTwitterProfileUrl(cleanUsername);
 
   const hidden = new BrowserWindow({
@@ -45,9 +48,7 @@ async function scrapeTwitterProfile(username, _cookieString) {
     },
   });
 
-  const chromeUA = getRealisticUserAgent();
-  hidden.webContents.session.setUserAgent(chromeUA);
-  hidden.webContents.setUserAgent(chromeUA);
+  hidden.webContents.setUserAgent(getRealisticUserAgent());
 
   try {
     const result = await loadAndExtract(hidden, profileUrl, cleanUsername);
@@ -120,28 +121,31 @@ const TWITTER_EXTRACT_SCRIPT = `
           // Get video indicator
           var hasVideo = article.querySelector('[data-testid="videoPlayer"]') !== null;
 
-          // Get metrics
+          // Get metrics (supports commas and K/M suffixes)
+          function parseMetricCount(raw) {
+            if (!raw) return 0;
+            var s = String(raw).replace(/,/g, '').trim().toLowerCase();
+            if (s.endsWith('k')) return Math.round(parseFloat(s) * 1000);
+            if (s.endsWith('m')) return Math.round(parseFloat(s) * 1000000);
+            return parseInt(s, 10) || 0;
+          }
           var likes = 0;
           var retweets = 0;
           var replies = 0;
           var metricGroups = article.querySelectorAll('[role="group"] button');
           metricGroups.forEach(function(btn) {
             var label = btn.getAttribute('aria-label') || '';
-            var replyMatch = label.match(/(\\d+)\\s*repl/i);
-            var rtMatch = label.match(/(\\d+)\\s*re(?:post|tweet)/i);
-            var likeMatch = label.match(/(\\d+)\\s*like/i);
-            if (replyMatch) replies = parseInt(replyMatch[1]);
-            if (rtMatch) retweets = parseInt(rtMatch[1]);
-            if (likeMatch) likes = parseInt(likeMatch[1]);
+            var replyMatch = label.match(/([\\d,.]+[kKmM]?)\\s*repl/i);
+            var rtMatch = label.match(/([\\d,.]+[kKmM]?)\\s*re(?:post|tweet)/i);
+            var likeMatch = label.match(/([\\d,.]+[kKmM]?)\\s*like/i);
+            if (replyMatch) replies = parseMetricCount(replyMatch[1]);
+            if (rtMatch) retweets = parseMetricCount(rtMatch[1]);
+            if (likeMatch) likes = parseMetricCount(likeMatch[1]);
           });
 
-          // Get display name of the tweet author
-          var authorEl = article.querySelector('[data-testid="User-Name"]');
-          var authorName = '';
-          if (authorEl) {
-            var spans = authorEl.querySelectorAll('span');
-            if (spans.length > 0) authorName = spans[0].innerText;
-          }
+          var fullPermalink = /^https?:\\/\\//i.test(tweetLink)
+            ? tweetLink
+            : 'https://x.com' + (tweetLink.startsWith('/') ? '' : '/') + tweetLink;
 
           tweets.push({
             id: tweetId,
@@ -152,8 +156,7 @@ const TWITTER_EXTRACT_SCRIPT = `
             likes: likes,
             retweets: retweets,
             replies: replies,
-            permalink: 'https://x.com' + tweetLink,
-            authorName: authorName,
+            permalink: fullPermalink,
           });
         } catch(_) {}
       });
@@ -202,28 +205,40 @@ const TWITTER_EXTRACT_SCRIPT = `
 
 function loadAndExtract(win, profileUrl, username) {
   return new Promise((resolve, reject) => {
+    let handled = false;
+    let settled = false;
+    const finish = (err, value) => {
+      if (settled) return;
+      settled = true;
+      handled = true;
+      clearTimeout(timeout);
+      if (err) reject(err);
+      else resolve(value);
+    };
+
     const timeout = setTimeout(() => {
-      reject(new Error(`Timed out loading @${username}'s Twitter profile`));
+      finish(new Error(`Timed out loading @${username}'s Twitter profile`));
     }, 35000);
 
-    let handled = false;
     win.webContents.on('did-finish-load', async () => {
       if (handled) return;
       handled = true;
       // Twitter/X is very JS-heavy; give extra time for tweets to render
       await sleep(5000);
+      if (settled || win.isDestroyed()) return;
 
       try {
         let data = await win.webContents.executeJavaScript(TWITTER_EXTRACT_SCRIPT);
-
-        clearTimeout(timeout);
+        if (settled || win.isDestroyed()) return;
 
         // If no tweets found, scroll and retry with full extraction
         if (!data.tweets || data.tweets.length === 0) {
           await win.webContents.executeJavaScript('window.scrollTo(0, 800)');
           await sleep(3000);
+          if (settled || win.isDestroyed()) return;
 
           const retryData = await win.webContents.executeJavaScript(TWITTER_EXTRACT_SCRIPT);
+          if (settled) return;
 
           if (retryData && retryData.tweets && retryData.tweets.length > 0) {
             data = {
@@ -238,10 +253,9 @@ function loadAndExtract(win, profileUrl, username) {
         }
 
         const profileData = buildTwitterProfile(username, data);
-        resolve(profileData);
+        finish(null, profileData);
       } catch (err) {
-        clearTimeout(timeout);
-        reject(new Error(`Failed to extract Twitter data for @${username}: ${err.message}`));
+        finish(new Error(`Failed to extract Twitter data for @${username}: ${err.message}`));
       }
     });
 
@@ -250,17 +264,13 @@ function loadAndExtract(win, profileUrl, username) {
       if (isMainFrame === false) return;
       if (code === -3 || code === -2 || code === -30 || code === 'ERR_ABORTED' || code === 'ERR_FAILED' || code === 'ERR_BLOCKED_BY_CSP') return;
       if (handled) return;
-      handled = true;
-      clearTimeout(timeout);
-      reject(new Error(`Failed to load @${username}'s Twitter profile: ${desc} (${code})`));
+      finish(new Error(`Failed to load @${username}'s Twitter profile: ${desc} (${code})`));
     });
 
     win.loadURL(profileUrl).catch((err) => {
       if (err && (err.code === 'ERR_ABORTED' || err.errno === -3 || err.code === 'ERR_FAILED' || err.errno === -2 || err.code === 'ERR_BLOCKED_BY_CSP' || err.errno === -30)) return;
       if (!handled) {
-        handled = true;
-        clearTimeout(timeout);
-        reject(err);
+        finish(err);
       }
     });
   });
@@ -271,20 +281,20 @@ function buildTwitterProfile(username, data) {
   if (data.headerName) {
     fullName = data.headerName;
   } else if (data.ogTitle) {
-    const m = data.ogTitle.match(/^(.+?)[\s(/@]/);
+    const m = data.ogTitle.match(/^(.+?)\s*[\(\/@]/);
     fullName = m ? m[1].trim() : data.ogTitle;
   }
 
   const posts = [];
   for (const tweet of (data.tweets || []).slice(0, 20)) {
     const caption = tweet.text || '';
-    const title = caption.length > 120 ? caption.slice(0, 119) + '…' : (caption || '(no text)');
 
     posts.push({
       id: tweet.id,
       shortcode: tweet.id,
       caption,
       timestamp: tweet.timestamp || new Date().toISOString(),
+      timestampEstimated: !tweet.timestamp,
       imageUrl: tweet.images && tweet.images.length > 0 ? tweet.images[0] : '',
       images: tweet.images || [],
       isVideo: tweet.hasVideo || false,

@@ -50,12 +50,6 @@ body {
   transition: filter 0.2s ease;
 }
 
-.btn-blur-active {
-  background: var(--accent) !important;
-  color: #fff !important;
-  border-color: var(--accent) !important;
-}
-
 /* ── Header ───────────────────────────────────────────────────────────── */
 
 .header {
@@ -520,43 +514,6 @@ body {
   color: var(--text);
 }
 
-.platform-icon {
-  font-size: 14px;
-  margin-right: 2px;
-}
-
-.platform-tag {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  padding: 1px 8px;
-  border-radius: 4px;
-  font-size: 11px;
-  font-weight: 600;
-  margin-right: 6px;
-  vertical-align: middle;
-}
-
-.platform-tag.platform-instagram {
-  background: linear-gradient(135deg, rgba(245,133,41,0.2), rgba(221,42,123,0.2));
-  color: #e1306c;
-}
-
-.platform-tag.platform-twitter {
-  background: rgba(29,155,240,0.15);
-  color: #1d9bf0;
-}
-
-.platform-tag.platform-facebook {
-  background: rgba(24,119,242,0.15);
-  color: #1877f2;
-}
-
-.platform-tag.platform-linkedin {
-  background: rgba(10,102,194,0.15);
-  color: #0a66c2;
-}
-
 .status-badge {
   display: flex;
   align-items: center;
@@ -634,26 +591,6 @@ body {
   background: var(--bg-hover);
   color: var(--text);
   border-color: var(--text-muted);
-}
-
-.btn-ghost {
-  background: transparent;
-  color: var(--text-secondary);
-}
-
-.btn-ghost:hover {
-  color: var(--text);
-  background: var(--bg-hover);
-}
-
-.btn-danger {
-  background: transparent;
-  color: var(--text-muted);
-  border: none;
-}
-
-.btn-danger:hover {
-  color: var(--error);
 }
 
 .btn-sm {
@@ -820,7 +757,7 @@ body {
 }
 
 .feed-search-wrap:focus-within .feed-search-icon {
-  color: var(--primary);
+  color: var(--border-focus);
 }
 
 .feed-search-input {
@@ -837,8 +774,8 @@ body {
 }
 
 .feed-search-input:focus {
-  border-color: var(--primary);
-  box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.2);
+  border-color: var(--border-focus);
+  box-shadow: 0 0 0 2px rgba(225, 48, 108, 0.2);
   background: var(--bg-input);
 }
 
@@ -1268,16 +1205,6 @@ body {
   display: flex;
   flex-direction: column;
   height: 100vh;
-}
-
-.feeds-section {
-  flex: 1;
-  overflow-y: auto;
-}
-
-.spinning {
-  animation: spin 1s linear infinite;
-  display: inline-block;
 }
 
 @keyframes spin {
@@ -2006,21 +1933,6 @@ body {
 }
 
 .reddit-query-toggle-btn:hover {
-  opacity: 1;
-}
-
-.reddit-hint-btn {
-  background: none;
-  border: none;
-  color: #ff4500;
-  font-size: 12px;
-  cursor: pointer;
-  padding: 0;
-  text-decoration: underline;
-  opacity: 0.85;
-}
-
-.reddit-hint-btn:hover {
   opacity: 1;
 }
 

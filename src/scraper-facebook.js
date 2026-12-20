@@ -7,11 +7,11 @@ const { getRealisticUserAgent } = require('./user-agent');
  * rendering, then extract posts from the DOM.
  *
  * Supports three page types (based on real DOM analysis):
- *   1. Facebook Pages  (e.g. "EventsInCalgary")
+ *   1. Facebook Pages  (e.g. "example-page")
  *      - Posts wrapped in div[aria-posinset] with data-virtualized="false"
  *      - Post body in [data-ad-rendering-role="story_message"]
  *      - Author in [data-ad-rendering-role="profile_name"] h2
- *   2. Group Event pages (e.g. "groups/CalgaryMetalSceneEvents/events")
+ *   2. Group Event pages (e.g. "groups/example-group/events")
  *      - h2 headings "Upcoming events" / "Past events" separate sections
  *      - Event cards have <a aria-label="EventName" href="/events/ID/...">
  *      - Date in small spans, "Shared by" info
@@ -43,9 +43,7 @@ async function scrapeFacebookProfile(identifier, subTab, fullUrl) {
     },
   });
 
-  const chromeUA = getRealisticUserAgent();
-  hidden.webContents.session.setUserAgent(chromeUA);
-  hidden.webContents.setUserAgent(chromeUA);
+  hidden.webContents.setUserAgent(getRealisticUserAgent());
 
   try {
     const result = await loadAndExtract(hidden, profileUrl, identifier, { isGroup, isEvent, subTab });
@@ -57,11 +55,21 @@ async function scrapeFacebookProfile(identifier, subTab, fullUrl) {
 
 function loadAndExtract(win, profileUrl, identifier, { isGroup, isEvent, subTab }) {
   return new Promise((resolve, reject) => {
+    let handled = false;
+    let settled = false;
+    const finish = (err, value) => {
+      if (settled) return;
+      settled = true;
+      handled = true;
+      clearTimeout(timeout);
+      if (err) reject(err);
+      else resolve(value);
+    };
+
     const timeout = setTimeout(() => {
-      reject(new Error(`Timed out loading Facebook page: ${identifier}`));
+      finish(new Error(`Timed out loading Facebook page: ${identifier}`));
     }, 60000);
 
-    let handled = false;
     win.webContents.on('did-finish-load', async () => {
       if (handled) return;
       handled = true;
@@ -76,13 +84,13 @@ function loadAndExtract(win, profileUrl, identifier, { isGroup, isEvent, subTab 
       // Facebook is JS-heavy; wait for rendering with slight random jitter
       const baseWait = (isGroup || isEvent) ? 9000 : 7000;
       await sleep(baseWait + Math.floor(Math.random() * 2000));
+      if (settled || win.isDestroyed()) return;
 
       try {
         // Check for login wall
         const currentUrl = win.webContents.getURL();
         if (currentUrl.includes('/login') || currentUrl.includes('checkpoint')) {
-          clearTimeout(timeout);
-          reject(new Error('Facebook requires login or verification checkpoint. Please check your Facebook login in UnSocial.'));
+          finish(new Error('Facebook requires login or verification checkpoint. Please check your Facebook login in UnSocial.'));
           return;
         }
 
@@ -90,18 +98,22 @@ function loadAndExtract(win, profileUrl, identifier, { isGroup, isEvent, subTab 
         const scroll1 = Math.floor(500 + Math.random() * 200);
         await win.webContents.executeJavaScript(`window.scrollBy(0, ${scroll1})`);
         await sleep(1800 + Math.floor(Math.random() * 600));
+        if (settled || win.isDestroyed()) return;
 
         const scroll2 = Math.floor(550 + Math.random() * 200);
         await win.webContents.executeJavaScript(`window.scrollBy(0, ${scroll2})`);
         await sleep(1800 + Math.floor(Math.random() * 600));
+        if (settled || win.isDestroyed()) return;
 
         const scroll3 = Math.floor(500 + Math.random() * 200);
         await win.webContents.executeJavaScript(`window.scrollBy(0, ${scroll3})`);
         await sleep(1800 + Math.floor(Math.random() * 600));
+        if (settled || win.isDestroyed()) return;
 
         // Scroll back to top so position-based filtering works correctly
         await win.webContents.executeJavaScript('window.scrollTo(0, 0)');
         await sleep(1000 + Math.floor(Math.random() * 400));
+        if (settled || win.isDestroyed()) return;
 
         // Determine page type for extraction
         const pageType = isGroup && subTab === 'events' ? 'group_events'
@@ -131,7 +143,7 @@ function loadAndExtract(win, profileUrl, identifier, { isGroup, isEvent, subTab 
               }
 
               // ════════════════════════════════════════════
-              // TYPE 1: Facebook Page posts (e.g. EventsInCalgary)
+              // TYPE 1: Facebook Page posts (e.g. example-page)
               // Posts are inside div[aria-posinset] containers
               // ════════════════════════════════════════════
               if (PAGE_TYPE === 'page') {
@@ -203,6 +215,7 @@ function loadAndExtract(win, profileUrl, identifier, { isGroup, isEvent, subTab 
 
                     // ── Timestamp ── (Facebook obfuscates these; best-effort)
                     var timestamp = null;
+                    var timestampEstimated = false;
                     // Look for relative time text in the header area
                     var headerSpans = inner.querySelectorAll('span[class] > a[role="link"] span');
                     for (var hs = 0; hs < headerSpans.length; hs++) {
@@ -215,6 +228,7 @@ function loadAndExtract(win, profileUrl, identifier, { isGroup, isEvent, subTab 
                     }
                     if (!timestamp) {
                       timestamp = Date.now() - (posts.length * 3600000);
+                      timestampEstimated = true;
                     }
 
                     // ── Engagement counts ──
@@ -223,21 +237,27 @@ function loadAndExtract(win, profileUrl, identifier, { isGroup, isEvent, subTab 
                     for (var eb = 0; eb < engagementBtns.length; eb++) {
                       var eTxt = engagementBtns[eb].innerText.trim();
                       var cMatch = eTxt.match(/(\\d+)\\s*comment/i);
-                      if (cMatch) { comments = parseInt(cMatch[1]); continue; }
-                      var sMatch = eTxt.match(/(\\d+)\\s*share/i);
-                      if (sMatch) continue; // skip shares
+                      if (cMatch) { comments = parseInt(cMatch[1], 10); continue; }
                     }
 
-                    var isVideo = inner.querySelector('video') !== null;
+                    var videoEl = inner.querySelector('video');
+                    var isVideo = videoEl !== null;
+                    var rawVidSrc = isVideo && videoEl.src ? videoEl.src : '';
+                    var safeVidSrc = /^https?:\\/\\//i.test(rawVidSrc) ? rawVidSrc : '';
+
+                    // Stable fallback ID derived from post text so refreshes don't duplicate RSS items
+                    var stableFallbackId = 'fb-page-' + simpleHash(textContent.substring(0, 120));
+                    var cleanPermalinkPath = permalink ? permalink.split(/[?#]/)[0] : '';
 
                     posts.push({
-                      id: permalink || ('fb-page-' + i + '-' + Date.now()),
-                      shortcode: permalink ? permalink.split('/').filter(Boolean).pop() : '',
+                      id: permalink || stableFallbackId,
+                      shortcode: cleanPermalinkPath ? cleanPermalinkPath.split('/').filter(Boolean).pop() : '',
                       caption: textContent,
                       timestamp: new Date(timestamp).toISOString(),
+                      timestampEstimated: timestampEstimated,
                       imageUrl: imageUrl,
                       isVideo: isVideo,
-                      videoUrl: isVideo ? (inner.querySelector('video') || {}).src || '' : '',
+                      videoUrl: safeVidSrc,
                       likes: likes,
                       comments: comments,
                       permalink: permalink || ${JSON.stringify(profileUrl)},
@@ -314,35 +334,28 @@ function loadAndExtract(win, profileUrl, identifier, { isGroup, isEvent, subTab 
                       if (card.offsetWidth > 300 && card.querySelectorAll('a[href*="/events/"]').length <= 3) break;
                     }
 
-                    // Extract date — look for text matching day/date patterns
+                    // Extract date & "Shared by" info in a single pass over spans
                     var eventDate = '';
+                    var sharedBy = '';
                     var allSpans = card.querySelectorAll('span');
                     for (var si = 0; si < allSpans.length; si++) {
                       var spanText = allSpans[si].innerText.trim();
-                      if (spanText.length > 3 && spanText.length < 60 &&
+                      if (!eventDate && spanText.length > 3 && spanText.length < 60 &&
                           spanText.match(/(this |next )?(monday|tuesday|wednesday|thursday|friday|saturday|sunday|today|tomorrow|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)/i) &&
                           spanText.match(/\\d|at|pm|am/i)) {
                         eventDate = spanText;
-                        break;
                       }
-                    }
-
-                    // Extract "Shared by" info
-                    var sharedBy = '';
-                    var sharedSpans = card.querySelectorAll('span');
-                    for (var sbi = 0; sbi < sharedSpans.length; sbi++) {
-                      var sbText = sharedSpans[sbi].innerText.trim();
-                      if (sbText.startsWith('Shared by ')) {
-                        sharedBy = sbText;
-                        break;
+                      if (!sharedBy && spanText.startsWith('Shared by ')) {
+                        sharedBy = spanText;
                       }
+                      if (eventDate && sharedBy) break;
                     }
 
                     // Extract image (background-image on a div, or img tag)
                     var img = '';
                     var bgDiv = card.querySelector('div[style*="background-image"]');
                     if (bgDiv) {
-                      var bgMatch = bgDiv.style.backgroundImage.match(/url\\("?([^"]+)"?\\)/);
+                      var bgMatch = bgDiv.style.backgroundImage.match(/url\\(["']?([^"')]+)["']?\\)/);
                       if (bgMatch) img = bgMatch[1];
                     }
                     if (!img) {
@@ -355,12 +368,9 @@ function loadAndExtract(win, profileUrl, identifier, { isGroup, isEvent, subTab 
                     if (eventDate) caption += ' \\u2014 ' + eventDate;
                     if (sharedBy) caption += ' (' + sharedBy + ')';
 
-                    // Parse date for timestamp
-                    var timestamp = null;
-                    if (eventDate) {
-                      var parsed = Date.parse(eventDate);
-                      if (!isNaN(parsed)) timestamp = parsed;
-                    }
+                    // Parse date for timestamp (guard against yearless strings parsing as 2001)
+                    var timestamp = parseEventDateMs(eventDate);
+                    var timestampEstimated = !timestamp;
                     if (!timestamp) timestamp = Date.now() - (events.length * 86400000);
 
                     events.push({
@@ -368,6 +378,7 @@ function loadAndExtract(win, profileUrl, identifier, { isGroup, isEvent, subTab 
                       shortcode: eventId,
                       caption: caption,
                       timestamp: new Date(timestamp).toISOString(),
+                      timestampEstimated: timestampEstimated,
                       imageUrl: img,
                       isVideo: false,
                       videoUrl: '',
@@ -425,12 +436,17 @@ function loadAndExtract(win, profileUrl, identifier, { isGroup, isEvent, subTab 
                       if (card.querySelector('img') && card.offsetWidth > 250) break;
                     }
 
-                    // Extract date — spans with date-like text
+                    // Extract date, location, and interest count in a single pass
                     var eventDate = '';
                     var eventLocation = '';
+                    var interestText = '';
                     var allSpans = card.querySelectorAll('span');
                     for (var si = 0; si < allSpans.length; si++) {
                       var spanText = allSpans[si].innerText.trim();
+                      if (!interestText && spanText.match(/\\d+\\s*interested/i)) {
+                        interestText = spanText;
+                        continue;
+                      }
                       if (!eventDate && spanText.length > 5 && spanText.length < 60 &&
                           spanText.match(/(mon|tue|wed|thu|fri|sat|sun|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|today|tomorrow)/i) &&
                           spanText.match(/\\d/)) {
@@ -442,20 +458,9 @@ function loadAndExtract(win, profileUrl, identifier, { isGroup, isEvent, subTab 
                           spanText !== eventName && spanText !== eventDate &&
                           !spanText.match(/interested|going|invite|share|more/i) &&
                           !spanText.match(/^\\d+ interested/)) {
-                        // Check if it looks like a location
                         if (allSpans[si].closest('div[class*="xu06os2"]')) {
                           eventLocation = spanText;
                         }
-                      }
-                    }
-
-                    // Interest/going counts
-                    var interestText = '';
-                    for (var it = 0; it < allSpans.length; it++) {
-                      var itTxt = allSpans[it].innerText.trim();
-                      if (itTxt.match(/\\d+\\s*interested/i)) {
-                        interestText = itTxt;
-                        break;
                       }
                     }
 
@@ -471,11 +476,8 @@ function loadAndExtract(win, profileUrl, identifier, { isGroup, isEvent, subTab 
                     if (interestText) caption += ' (' + interestText + ')';
 
                     // Timestamp
-                    var timestamp = null;
-                    if (eventDate) {
-                      var parsed = Date.parse(eventDate);
-                      if (!isNaN(parsed)) timestamp = parsed;
-                    }
+                    var timestamp = parseEventDateMs(eventDate);
+                    var timestampEstimated = !timestamp;
                     if (!timestamp) timestamp = Date.now() - (events.length * 86400000);
 
                     events.push({
@@ -483,6 +485,7 @@ function loadAndExtract(win, profileUrl, identifier, { isGroup, isEvent, subTab 
                       shortcode: eventId,
                       caption: caption,
                       timestamp: new Date(timestamp).toISOString(),
+                      timestampEstimated: timestampEstimated,
                       imageUrl: img,
                       isVideo: false,
                       videoUrl: '',
@@ -523,48 +526,61 @@ function loadAndExtract(win, profileUrl, identifier, { isGroup, isEvent, subTab 
               };
             }
 
+            function simpleHash(str) {
+              var h = 5381;
+              for (var k = 0; k < str.length; k++) {
+                h = ((h << 5) + h) + str.charCodeAt(k);
+                h = h & h;
+              }
+              return Math.abs(h).toString(36);
+            }
+
+            function parseEventDateMs(eventDate) {
+              if (!eventDate) return null;
+              var parsed = Date.parse(eventDate);
+              if (!isNaN(parsed) && new Date(parsed).getFullYear() >= 2020) {
+                return parsed;
+              }
+              return null;
+            }
+
             function parseRelativeTime(str) {
               if (!str) return null;
               str = str.toLowerCase().trim();
               if (str === 'just now' || str === 'now') return 0;
-              var match = str.match(/^(\\d+)\\s*(s|m|h|d|w|min|hr|sec|hour|day|week|minute|second)/);
+              var match = str.match(/^(\\d+)\\s*(months?|mo|years?|yrs?|y|weeks?|w|days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\\b/);
               if (!match) return null;
-              var n = parseInt(match[1]);
+              var n = parseInt(match[1], 10);
               var unit = match[2];
-              if (unit.startsWith('s')) return n * 1000;
-              if (unit.startsWith('min') || unit === 'm') return n * 60000;
-              if (unit.startsWith('h')) return n * 3600000;
-              if (unit.startsWith('d')) return n * 86400000;
+              if (unit.startsWith('mo')) return n * 2592000000;
+              if (unit.startsWith('y')) return n * 31536000000;
               if (unit.startsWith('w')) return n * 604800000;
+              if (unit.startsWith('d')) return n * 86400000;
+              if (unit.startsWith('h')) return n * 3600000;
+              if (unit.startsWith('m')) return n * 60000;
+              if (unit.startsWith('s')) return n * 1000;
               return null;
             }
           })();
         `);
 
-        clearTimeout(timeout);
-        resolve(data);
+        finish(null, data);
       } catch (err) {
-        clearTimeout(timeout);
-        reject(new Error(`Failed to extract Facebook data: ${err.message}`));
+        finish(new Error(`Failed to extract Facebook data: ${err.message}`));
       }
     });
 
     win.webContents.on('did-fail-load', (_e, code, desc, _url, isMainFrame) => {
-      // Ignore subframes and non-critical navigation cancellations
       if (isMainFrame === false) return;
       if (code === -3 || code === -2 || code === -30 || code === 'ERR_ABORTED' || code === 'ERR_FAILED' || code === 'ERR_BLOCKED_BY_CSP') return;
       if (handled) return;
-      handled = true;
-      clearTimeout(timeout);
-      reject(new Error(`Failed to load Facebook page: ${desc} (${code})`));
+      finish(new Error(`Failed to load Facebook page: ${desc} (${code})`));
     });
 
     win.loadURL(profileUrl).catch((err) => {
-      if (err && (err.code === 'ERR_ABORTED' || err.errno === -3 || err.code === 'ERR_FAILED' || err.errno === -2)) return;
+      if (err && (err.code === 'ERR_ABORTED' || err.errno === -3 || err.code === 'ERR_FAILED' || err.errno === -2 || err.code === 'ERR_BLOCKED_BY_CSP' || err.errno === -30)) return;
       if (!handled) {
-        handled = true;
-        clearTimeout(timeout);
-        reject(err);
+        finish(err);
       }
     });
   });

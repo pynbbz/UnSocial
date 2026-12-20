@@ -10,8 +10,9 @@ const { getRealisticUserAgent } = require('./user-agent');
  * Much more reliable than raw HTTP requests since Instagram requires
  * full JavaScript execution to render post grids.
  */
-async function scrapeInstagramProfile(username, _cookieString) {
-  const profileUrl = `https://www.instagram.com/${username}/`;
+async function scrapeInstagramProfile(username) {
+  const cleanUsername = String(username || '').trim().replace(/^@+/, '');
+  const profileUrl = `https://www.instagram.com/${encodeURIComponent(cleanUsername)}/`;
 
   // Create a hidden browser window that shares the default session (logged-in cookies)
   const hidden = new BrowserWindow({
@@ -22,72 +23,88 @@ async function scrapeInstagramProfile(username, _cookieString) {
       contextIsolation: false,
       nodeIntegration: false,
       backgroundThrottling: false,
-      // Default session → picks up Instagram login cookies automatically
+      // Default session -> picks up Instagram login cookies automatically
     },
   });
 
-  const chromeUA = getRealisticUserAgent();
-  hidden.webContents.session.setUserAgent(chromeUA);
-  hidden.webContents.setUserAgent(chromeUA);
+  hidden.webContents.setUserAgent(getRealisticUserAgent());
 
   try {
-    const result = await loadAndExtract(hidden, profileUrl, username);
+    const result = await loadAndExtract(hidden, profileUrl, cleanUsername);
     return result;
   } finally {
     if (!hidden.isDestroyed()) hidden.destroy();
   }
 }
 
+const IG_DOM_LINKS_JS = `
+  (function() {
+    var postLinks = document.querySelectorAll('a[href*="/p/"], a[href*="/reel/"]');
+    var posts = [];
+    var seen = new Set();
+    postLinks.forEach(function(a) {
+      var href = a.getAttribute('href') || '';
+      var match = href.match(/\\/(p|reel)\\/([A-Za-z0-9_-]+)/);
+      if (!match) return;
+      var shortcode = match[2];
+      if (seen.has(shortcode)) return;
+      seen.add(shortcode);
+
+      var img = a.querySelector('img');
+      var imgSrc = img ? img.src : '';
+      var altText = img ? (img.alt || '') : '';
+      var caption = '';
+      if (altText &&
+          !/^Photo (?:by|shared by) .+ on [A-Za-z]+ \\d{1,2}, \\d{4}\\./i.test(altText) &&
+          !/^May be (?:an? |the )?(?:image|cartoon|graphic|photo|illustration|drawing|poster|text) of /i.test(altText) &&
+          !/^No photo description available/i.test(altText)) {
+        caption = altText;
+      }
+
+      posts.push({
+        shortcode: shortcode,
+        imageUrl: imgSrc,
+        caption: caption,
+        type: match[1],
+      });
+    });
+    return posts;
+  })()
+`;
+
 /**
  * Navigate to the profile page, wait for it to render, then pull data out.
  */
 function loadAndExtract(win, profileUrl, username) {
   return new Promise((resolve, reject) => {
-    const timeout = setTimeout(() => {
-      reject(new Error(`Timed out loading @${username}'s profile`));
-    }, 30000);
-
     let handled = false;
+    let settled = false;
+    const finish = (err, value) => {
+      if (settled) return;
+      settled = true;
+      handled = true;
+      clearTimeout(timeout);
+      if (err) reject(err);
+      else resolve(value);
+    };
+
+    const timeout = setTimeout(() => {
+      finish(new Error(`Timed out loading @${username}'s profile`));
+    }, 60000);
+
     win.webContents.on('did-finish-load', async () => {
       if (handled) return;
       handled = true;
       // Give the SPA time to render posts (Instagram loads them async)
       await sleep(4000);
+      if (settled || win.isDestroyed()) return;
 
       try {
         // ── Extract all data from the fully rendered page ──
         const data = await win.webContents.executeJavaScript(`
           (function() {
             try {
-              // ── Query the DOM for post links ──
-              var postLinks = document.querySelectorAll('a[href*="/p/"], a[href*="/reel/"]');
-              var posts = [];
-              var seen = new Set();
-
-              postLinks.forEach(function(a) {
-                var href = a.getAttribute('href');
-                var match = href.match(/\\/(p|reel)\\/([A-Za-z0-9_-]+)/);
-                if (!match) return;
-                var shortcode = match[2];
-                if (seen.has(shortcode)) return;
-                seen.add(shortcode);
-
-                var img = a.querySelector('img');
-                var imgSrc = img ? img.src : '';
-                var altText = img ? (img.alt || '') : '';
-                // Don't treat Instagram's AI image description as post caption
-                var caption = '';
-                if (altText && !altText.startsWith('Photo by') && !altText.startsWith('Photo shared by') && !altText.startsWith('May be') && altText !== 'No photo description available.') {
-                  caption = altText;
-                }
-
-                posts.push({
-                  shortcode: shortcode,
-                  imageUrl: imgSrc,
-                  caption: caption,
-                  type: match[1],
-                });
-              });
+              var posts = ${IG_DOM_LINKS_JS};
 
               // ── Profile info from meta tags ──
               var ogTitle = '';
@@ -101,19 +118,18 @@ function loadAndExtract(win, profileUrl, username) {
               el = document.querySelector('meta[property="og:image"]');
               if (el) ogImage = el.content || '';
 
-              // ── Search embedded JSON script tags for rich post data ──
+              // ── Search embedded JSON script tags for rich post data (pre-filter before JSON.parse) ──
               var embeddedPosts = [];
               try {
                 var scripts = document.querySelectorAll('script[type="application/json"]');
                 scripts.forEach(function(s) {
                   try {
-                    var json = JSON.parse(s.textContent);
-                    var str = JSON.stringify(json);
-                    if (str.includes('edge_owner_to_timeline_media') ||
-                        str.includes('xdt_api__v1__feed__user_timeline_graphql_connection') ||
-                        str.includes('taken_at_timestamp') ||
-                        str.includes('shortcode')) {
-                      embeddedPosts.push(json);
+                    var txt = s.textContent || '';
+                    if (txt.includes('edge_owner_to_timeline_media') ||
+                        txt.includes('xdt_api__v1__feed__user_timeline_graphql_connection') ||
+                        txt.includes('taken_at_timestamp') ||
+                        txt.includes('shortcode')) {
+                      embeddedPosts.push(JSON.parse(txt));
                     }
                   } catch(_) {}
                 });
@@ -138,8 +154,7 @@ function loadAndExtract(win, profileUrl, username) {
             }
           })();
         `);
-
-        clearTimeout(timeout);
+        if (settled) return;
 
         // ── Build profile from extracted data ──
         const profileData = buildProfileData(username, data);
@@ -153,38 +168,13 @@ function loadAndExtract(win, profileUrl, username) {
         }
 
         // If still no posts, scroll down and retry once
-        if (profileData.posts.length === 0) {
+        if (profileData.posts.length === 0 && !settled && !win.isDestroyed()) {
           await win.webContents.executeJavaScript('window.scrollTo(0, document.body.scrollHeight)');
           await sleep(2500);
+          if (settled || win.isDestroyed()) return;
 
-          const retryPosts = await win.webContents.executeJavaScript(`
-            (function() {
-              var postLinks = document.querySelectorAll('a[href*="/p/"], a[href*="/reel/"]');
-              var posts = [];
-              var seen = new Set();
-              postLinks.forEach(function(a) {
-                var href = a.getAttribute('href');
-                var match = href.match(/\\/(p|reel)\\/([A-Za-z0-9_-]+)/);
-                if (!match) return;
-                var shortcode = match[2];
-                if (seen.has(shortcode)) return;
-                seen.add(shortcode);
-                var img = a.querySelector('img');
-                var altText = img ? (img.alt || '') : '';
-                var caption = '';
-                if (altText && !altText.startsWith('Photo by') && !altText.startsWith('Photo shared by') && !altText.startsWith('May be') && altText !== 'No photo description available.') {
-                  caption = altText;
-                }
-                posts.push({
-                  shortcode: shortcode,
-                  imageUrl: img ? img.src : '',
-                  caption: caption,
-                  type: match[1],
-                });
-              });
-              return posts;
-            })();
-          `);
+          const retryPosts = await win.webContents.executeJavaScript(IG_DOM_LINKS_JS);
+          if (settled) return;
 
           if (retryPosts && retryPosts.length > 0) {
             profileData.posts = retryPosts.map((p) => ({
@@ -197,35 +187,32 @@ function loadAndExtract(win, profileUrl, username) {
               videoUrl: null,
               likes: 0,
               comments: 0,
-              permalink: `https://www.instagram.com/p/${p.shortcode}/`,
+              permalink: `https://www.instagram.com/${p.type === 'reel' ? 'reel' : 'p'}/${p.shortcode}/`,
             }));
             await enrichPostDetails(profileData.posts.slice(0, 12));
           }
         }
 
-        resolve(profileData);
+        // Ensure every post (including indices 12+) has a valid timestamp
+        assignFallbackTimestamps(profileData.posts);
+
+        finish(null, profileData);
       } catch (err) {
-        clearTimeout(timeout);
-        reject(new Error(`Failed to extract data for @${username}: ${err.message}`));
+        finish(new Error(`Failed to extract data for @${username}: ${err.message}`));
       }
     });
 
     win.webContents.on('did-fail-load', (_e, code, desc, _url, isMainFrame) => {
-      // Ignore subframes and non-critical navigation cancellations
       if (isMainFrame === false) return;
       if (code === -3 || code === -2 || code === -30 || code === 'ERR_ABORTED' || code === 'ERR_FAILED' || code === 'ERR_BLOCKED_BY_CSP') return;
       if (handled) return;
-      handled = true;
-      clearTimeout(timeout);
-      reject(new Error(`Failed to load @${username}'s profile: ${desc} (${code})`));
+      finish(new Error(`Failed to load @${username}'s profile: ${desc} (${code})`));
     });
 
     win.loadURL(profileUrl).catch((err) => {
       if (err && (err.code === 'ERR_ABORTED' || err.errno === -3 || err.code === 'ERR_FAILED' || err.errno === -2 || err.code === 'ERR_BLOCKED_BY_CSP' || err.errno === -30)) return;
       if (!handled) {
-        handled = true;
-        clearTimeout(timeout);
-        reject(err);
+        finish(err);
       }
     });
   });
@@ -342,8 +329,15 @@ function findEdges(obj, depth = 0) {
     }
   }
 
-  const keys = Array.isArray(obj) ? [...obj.keys()] : Object.keys(obj);
-  for (const key of keys) {
+  if (Array.isArray(obj)) {
+    for (let i = 0; i < obj.length; i++) {
+      const result = findEdges(obj[i], depth + 1);
+      if (result.length > 0) return result;
+    }
+    return [];
+  }
+
+  for (const key of Object.keys(obj)) {
     const result = findEdges(obj[key], depth + 1);
     if (result.length > 0) return result;
   }
@@ -377,24 +371,34 @@ function isAccessibilityCaption(text) {
 }
 
 /**
- * Decode common HTML entities.
+ * Decode common HTML entities safely (decoding &amp; last to avoid double-unescaping).
  */
 function decodeHtmlEntities(str) {
   if (!str) return '';
   return str
+    .replace(/&#x([0-9a-f]+);/gi, (m, code) => {
+      const cp = parseInt(code, 16);
+      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : m;
+    })
+    .replace(/&#(\d+);/g, (m, code) => {
+      const cp = parseInt(code, 10);
+      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : m;
+    })
     .replace(/&quot;/g, '"')
-    .replace(/&amp;/g, '&')
+    .replace(/&#39;|&apos;/g, "'")
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
-    .replace(/&#x2019;/g, '\u2019')
-    .replace(/&#x2018;/g, '\u2018')
-    .replace(/&#x201c;/g, '\u201c')
-    .replace(/&#x201d;/g, '\u201d')
-    .replace(/&#x2014;/g, '\u2014')
-    .replace(/&#x2022;/g, '\u2022')
-    .replace(/&#064;/g, '@')
-    .replace(/&#x([0-9a-f]+);/gi, (_, code) => String.fromCodePoint(parseInt(code, 16)))
-    .replace(/&#(\d+);/g, (_, code) => String.fromCodePoint(parseInt(code, 10)));
+    .replace(/&amp;/g, '&');
+}
+
+function extractMetaContent(html, attrPattern) {
+  const re1 = new RegExp(`<meta\\s+(?:property|name)=["'](?:${attrPattern})["'][^>]*?\\scontent=(?:"([^"]*)"|'([^']*)')`, 'i');
+  const m1 = html.match(re1);
+  if (m1) return m1[1] !== undefined ? m1[1] : m1[2];
+  const re2 = new RegExp(`<meta[^>]*?\\scontent=(?:"([^"]*)"|'([^']*)')[^>]*?\\s(?:property|name)=["'](?:${attrPattern})["']`, 'i');
+  const m2 = html.match(re2);
+  if (m2) return m2[1] !== undefined ? m2[1] : m2[2];
+  return null;
 }
 
 /**
@@ -406,30 +410,28 @@ function decodeHtmlEntities(str) {
 async function enrichSinglePost(shortcode) {
   // Method 1: OpenGraph meta tags via Facebook crawler User-Agent
   try {
-    const res = await fetch(`https://www.instagram.com/p/${shortcode}/`, {
+    const res = await fetch(`https://www.instagram.com/p/${encodeURIComponent(shortcode)}/`, {
       headers: {
         'User-Agent': 'facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)',
         'Accept': 'text/html,application/xhtml+xml',
       },
+      signal: AbortSignal.timeout(8000),
     });
 
     if (res.ok) {
       const html = await res.text();
-      const mDesc = html.match(/<meta\s+(?:property|name)=["'](?:og:)?description["']\s+content=["']([^"']*)["']/i) ||
-                    html.match(/content=["']([^"']*)["']\s+(?:property|name)=["'](?:og:)?description["']/i);
-      const mTitle = html.match(/<meta\s+property=["']og:title["']\s+content=["']([^"']*)["']/i) ||
-                     html.match(/content=["']([^"']*)["']\s+property=["']og:title["']/i);
-      const mImage = html.match(/<meta\s+property=["']og:image["']\s+content=["']([^"']*)["']/i) ||
-                     html.match(/content=["']([^"']*)["']\s+property=["']og:image["']/i);
+      const descRaw = extractMetaContent(html, 'og:description|description');
+      const titleRaw = extractMetaContent(html, 'og:title');
+      const imageRaw = extractMetaContent(html, 'og:image');
 
       let caption = '';
       let likes = 0;
       let comments = 0;
       let postDate = null;
 
-      if (mDesc) {
-        const rawDesc = decodeHtmlEntities(mDesc[1]);
-        // Pattern: "681 likes, 215 comments - whatsgoodcalgary on September 23, 2026: \"Caption text here\"."
+      if (descRaw !== null) {
+        const rawDesc = decodeHtmlEntities(descRaw);
+        // Pattern: "681 likes, 215 comments - exampleuser on September 23, 2026: \"Caption text here\"."
         const parsed = rawDesc.match(/^([\d,]+)\s+likes?,\s+([\d,]+)\s+comments?\s+-\s+([^\s]+)\s+on\s+([A-Za-z]+ \d{1,2}, \d{4}):\s*(?:["“']([\s\S]*?)["”'](?:\.\s*)?)?$/);
         if (parsed) {
           likes = parseInt(parsed[1].replace(/,/g, ''), 10) || 0;
@@ -447,8 +449,8 @@ async function enrichSinglePost(shortcode) {
         }
       }
 
-      if (!caption && mTitle) {
-        const rawTitle = decodeHtmlEntities(mTitle[1]);
+      if (!caption && titleRaw !== null) {
+        const rawTitle = decodeHtmlEntities(titleRaw);
         const titleMatch = rawTitle.match(/Instagram:\s*["“']([\s\S]*?)["”']$/);
         if (titleMatch) caption = titleMatch[1].trim();
       }
@@ -459,7 +461,7 @@ async function enrichSinglePost(shortcode) {
           likes,
           comments,
           postDate,
-          imageUrl: mImage ? decodeHtmlEntities(mImage[1]) : null,
+          imageUrl: imageRaw ? decodeHtmlEntities(imageRaw) : null,
         };
       }
     }
@@ -467,11 +469,12 @@ async function enrichSinglePost(shortcode) {
 
   // Method 2: Embed captioned fallback via Googlebot User-Agent
   try {
-    const embedRes = await fetch(`https://www.instagram.com/p/${shortcode}/embed/captioned/`, {
+    const embedRes = await fetch(`https://www.instagram.com/p/${encodeURIComponent(shortcode)}/embed/captioned/`, {
       headers: {
         'User-Agent': 'Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)',
         'Accept': 'text/html,application/xhtml+xml',
       },
+      signal: AbortSignal.timeout(8000),
     });
 
     if (embedRes.ok) {
@@ -501,6 +504,16 @@ async function enrichSinglePost(shortcode) {
   } catch (_) {}
 
   return null;
+}
+
+function assignFallbackTimestamps(posts) {
+  const now = Date.now();
+  for (let i = 0; i < posts.length; i++) {
+    if (!posts[i].timestamp) {
+      posts[i].timestamp = new Date(now - i * 3600000).toISOString();
+      posts[i].timestampEstimated = true;
+    }
+  }
 }
 
 /**
@@ -536,18 +549,11 @@ async function enrichPostDetails(posts) {
     }
   }
 
-  // Assign fallback timestamps for any posts still without one
-  const now = Date.now();
-  for (let i = 0; i < posts.length; i++) {
-    if (!posts[i].timestamp) {
-      posts[i].timestamp = new Date(now - i * 3600000).toISOString();
-      posts[i].timestampEstimated = true;
-    }
-  }
+  assignFallbackTimestamps(posts);
 }
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-module.exports = { scrapeInstagramProfile, isAccessibilityCaption, enrichPostDetails, enrichSinglePost };
+module.exports = { scrapeInstagramProfile };

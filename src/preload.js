@@ -26,7 +26,6 @@ contextBridge.exposeInMainWorld('api', {
   checkRedditLogin: () => ipcRenderer.invoke('check-reddit-login'),
   logoutReddit: () => ipcRenderer.invoke('logout-reddit'),
   parseRedditUrl: (url) => ipcRenderer.invoke('parse-reddit-url', url),
-  toggleRedditDirectLink: (username, platform) => ipcRenderer.invoke('toggle-reddit-direct-link', username, platform),
 
   // Telegram Auth & Features (for Private Channels)
   openTelegramLogin: () => ipcRenderer.invoke('open-telegram-login'),
@@ -43,7 +42,6 @@ contextBridge.exposeInMainWorld('api', {
   forceResetPlatform: (platform) => ipcRenderer.invoke('force-reset-platform', platform),
 
   // Custom website
-  startCustomFeed: (url) => ipcRenderer.invoke('start-custom-feed', url),
   reconfigureCustomFeed: (username) => ipcRenderer.invoke('reconfigure-custom-feed', username),
   openCustomLogin: (url, username) => ipcRenderer.invoke('open-custom-login', url, username),
   confirmCustomLogin: (username) => ipcRenderer.invoke('confirm-custom-login', username),
@@ -74,7 +72,6 @@ contextBridge.exposeInMainWorld('api', {
   tunnelState: () => ipcRenderer.invoke('tunnel-state'),
   tunnelGetSettings: () => ipcRenderer.invoke('tunnel-get-settings'),
   tunnelSaveSettings: (s) => ipcRenderer.invoke('tunnel-save-settings', s),
-  tunnelGetProvider: () => ipcRenderer.invoke('tunnel-get-provider'),
   tunnelSetProvider: (providerId) => ipcRenderer.invoke('tunnel-set-provider', providerId),
 
   // Feed Token
@@ -95,18 +92,26 @@ contextBridge.exposeInMainWorld('api', {
   getAppVersion: () => ipcRenderer.invoke('get-app-version'),
   openExternal: (url) => ipcRenderer.invoke('open-external', url),
 
-  // Events from main process
+  // Events from main process (return unsubscribe functions to avoid listener leaks)
   onLoginStatus: (callback) => {
-    ipcRenderer.on('login-status', (_e, data) => callback(data));
+    const handler = (_e, data) => callback(data);
+    ipcRenderer.on('login-status', handler);
+    return () => ipcRenderer.removeListener('login-status', handler);
   },
   onTunnelStatus: (callback) => {
-    ipcRenderer.on('tunnel-status', (_e, data) => callback(data));
+    const handler = (_e, data) => callback(data);
+    ipcRenderer.on('tunnel-status', handler);
+    return () => ipcRenderer.removeListener('tunnel-status', handler);
   },
   onFeedsUpdated: (callback) => {
-    ipcRenderer.on('feeds-updated', () => callback());
+    const handler = () => callback();
+    ipcRenderer.on('feeds-updated', handler);
+    return () => ipcRenderer.removeListener('feeds-updated', handler);
   },
   onNotificationsUpdated: (callback) => {
-    ipcRenderer.on('notifications-updated', (_e, data) => callback(data));
+    const handler = (_e, data) => callback(data);
+    ipcRenderer.on('notifications-updated', handler);
+    return () => ipcRenderer.removeListener('notifications-updated', handler);
   },
 
   // Notifications

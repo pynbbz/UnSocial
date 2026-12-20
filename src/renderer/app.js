@@ -16,10 +16,8 @@ const addError = $('#add-error');
 const feedsList = $('#feeds-list');
 const feedTabsBar = $('#feed-tabs-bar');
 const feedTabs = $('#feed-tabs');
-const feedSearchWrap = $('#feed-search-wrap');
 const feedSearchInput = $('#feed-search-input');
 const btnClearSearch = $('#btn-clear-search');
-const emptyState = $('#empty-state');
 const feedCount = $('#feed-count');
 const btnRefreshAll = $('#btn-refresh-all');
 const btnCopyOpml = $('#btn-copy-opml');
@@ -82,75 +80,102 @@ let resolvedFeedBase = '';
 
 // Active platform tab in feed list
 let activeGroup = null;
+let isInitializing = true;
+let cachedFeeds = null;
+let renderFeedsSeq = 0;
 
 // ── Init ────────────────────────────────────────────────────────────────
 
 (async function init() {
-  serverPort = await window.api.getServerPort();
-  resolvedFeedBase = await window.api.getResolvedFeedBaseUrl();
+  try {
+    const [
+      port,
+      feedBase,
+      version,
+      initialNotifications,
+      initialToken,
+      publicBaseUrl,
+      tunnelSettings,
+      tState,
+    ] = await Promise.all([
+      window.api.getServerPort(),
+      window.api.getResolvedFeedBaseUrl(),
+      window.api.getAppVersion(),
+      window.api.getNotifications(),
+      window.api.getFeedToken(),
+      window.api.getFeedPublicBaseUrl(),
+      window.api.tunnelGetSettings(),
+      window.api.tunnelState(),
+    ]);
 
-  // Display app version
-  const version = await window.api.getAppVersion();
-  const versionEl = $('#app-version');
-  if (versionEl && version) versionEl.textContent = `v${version}`;
+    serverPort = port || 3845;
+    resolvedFeedBase = feedBase || '';
 
-  // Load notifications
-  notifications = await window.api.getNotifications();
-  renderNotifications();
+    // Display app version
+    const versionEl = $('#app-version');
+    if (versionEl && version) versionEl.textContent = `v${version}`;
 
-  // Load feed token
-  feedToken = await window.api.getFeedToken();
-  updateTokenUI();
+    // Load notifications
+    notifications = Array.isArray(initialNotifications) ? initialNotifications : [];
+    renderNotifications();
 
-  const feedPublicBaseInput = $('#feed-public-base-input');
-  if (feedPublicBaseInput) {
-    feedPublicBaseInput.value = await window.api.getFeedPublicBaseUrl();
+    // Load feed token
+    feedToken = initialToken || '';
+
+    const feedPublicBaseInput = $('#feed-public-base-input');
+    if (feedPublicBaseInput) {
+      feedPublicBaseInput.value = publicBaseUrl || '';
+    }
+
+    // Load tunnel settings
+    tunnelProvider = tunnelSettings?.provider || 'cloudflare';
+    tunnelDomain = tunnelSettings?.domain || '';
+    updateProviderUI();
+    updateDomainDisplay();
+
+    // Populate domain input
+    const domainInput = $('#tunnel-domain-input');
+    if (domainInput) domainInput.value = tunnelDomain;
+    const tunnelNameInput = $('#tunnel-name-input');
+    if (tunnelNameInput) tunnelNameInput.value = tunnelSettings?.tunnelName || 'unsocial-tunnel';
+
+    $('#wizard-domain').textContent = tunnelDomain || '<your-domain>';
+    $('#wizard-tunnel-name').textContent = tunnelSettings?.tunnelName || 'unsocial-tunnel';
+
+    // Check tunnel state — for Tailscale the domain comes from the daemon,
+    // not from user settings, so pull it from the live state too.
+    if (tunnelProvider === 'tailscale' && tState?.domain) {
+      tunnelDomain = tState.domain;
+      updateTailscaleHostnameDisplay();
+    }
+    updateTokenUI({ skipUrls: true });
+    updateTunnelUI(tState?.status || 'stopped', { skipRemoteWeb: true });
+    updatePublicAccessIcon();
+
+    // Setup Reddit, Telegram, Calendar & Reconfigure modals
+    setupRedditModal();
+    setupTelegramModal();
+    setupCalendarModal();
+    setupReconfigureModal();
+
+    // Load Remote Web Access settings & check logins in parallel
+    await Promise.allSettled([
+      updateRemoteWebUI(),
+      window.api.checkLogin(),
+      window.api.checkTwitterLogin(),
+      window.api.checkFacebookLogin(),
+      window.api.checkLinkedInLogin(),
+      window.api.checkRedditLogin(),
+      window.api.checkTelegramLogin(),
+    ]);
+  } catch (err) {
+    console.error('Failed to initialize app:', err);
+    toast('Failed to load some settings', 'error');
+  } finally {
+    isInitializing = false;
   }
 
-  // Load tunnel settings
-  const tunnelSettings = await window.api.tunnelGetSettings();
-  tunnelProvider = tunnelSettings.provider || 'cloudflare';
-  tunnelDomain = tunnelSettings.domain || '';
-  updateProviderUI();
-  updateDomainDisplay();
-
-  // Populate domain input
-  const domainInput = $('#tunnel-domain-input');
-  if (domainInput) domainInput.value = tunnelDomain;
-  const tunnelNameInput = $('#tunnel-name-input');
-  if (tunnelNameInput) tunnelNameInput.value = tunnelSettings.tunnelName || 'unsocial-tunnel';
-
-  $('#wizard-domain').textContent = tunnelDomain || '<your-domain>';
-  $('#wizard-tunnel-name').textContent = tunnelSettings.tunnelName || 'unsocial-tunnel';
-
-  // Check tunnel state — for Tailscale the domain comes from the daemon,
-  // not from user settings, so pull it from the live state too.
-  const tState = await window.api.tunnelState();
-  if (tunnelProvider === 'tailscale' && tState.domain) {
-    tunnelDomain = tState.domain;
-    updateTailscaleHostnameDisplay();
-  }
-  updateTunnelUI(tState.status);
-  updatePublicAccessIcon();
-
-  // Load Remote Web Access settings
-  await updateRemoteWebUI();
-
-  // Check logins
-  await window.api.checkLogin();
-  await window.api.checkTwitterLogin();
-  await window.api.checkFacebookLogin();
-  await window.api.checkLinkedInLogin();
-  await window.api.checkRedditLogin();
-  await window.api.checkTelegramLogin();
-
-  // Setup Reddit, Telegram, Calendar & Reconfigure modals
-  setupRedditModal();
-  setupTelegramModal();
-  setupCalendarModal();
-  setupReconfigureModal();
-
-  // Load feeds
+  // Load feeds once after initial state is ready
   await renderFeeds();
 })();
 
@@ -178,7 +203,9 @@ window.api.onLoginStatus(({ platform, loggedIn }) => {
     updatePlatformLoginUI('instagram', loggedIn);
   }
   // Re-render feeds so logged-out platforms show red background
-  renderFeeds();
+  if (!isInitializing) {
+    renderFeeds({ useCache: true });
+  }
 });
 
 window.api.onTunnelStatus(async ({ status, provider }) => {
@@ -204,7 +231,7 @@ window.api.onTunnelStatus(async ({ status, provider }) => {
           tunnelDomain = tState.domain;
           updateDomainDisplay();
           updateTunnelUrls();
-          renderFeeds();
+          renderFeeds({ useCache: true });
         }
         const verify = $('#step-ts-verify-status');
         if (verify) {
@@ -226,15 +253,15 @@ if (window.api.onFeedsUpdated) {
 // Live notification updates from main process
 if (window.api.onNotificationsUpdated) {
   window.api.onNotificationsUpdated((data) => {
-    notifications = data;
+    notifications = Array.isArray(data) ? data : [];
     renderNotifications();
-    if (!document.querySelector('.feed-edit-container')) {
-      renderFeeds();
+    if (!isInitializing && !document.querySelector('.feed-edit-container')) {
+      renderFeeds({ useCache: true });
     }
   });
 }
 
-function updateTunnelUI(status) {
+function updateTunnelUI(status, { skipRemoteWeb = false } = {}) {
   currentTunnelStatus = status;
   tunnelRunning = status === 'running';
   tunnelStatusText.textContent =
@@ -247,7 +274,7 @@ function updateTunnelUI(status) {
     status === 'running' ? '⏹ Stop Tunnel' :
     status === 'starting' ? '⏳ Connecting…' : '▶ Start Tunnel';
   btnTunnelToggle.disabled = status === 'starting';
-  updateTunnelUrls();
+  updateTunnelUrls({ skipRemoteWeb });
   updatePublicAccessIcon();
 }
 
@@ -292,34 +319,39 @@ providerButtons.forEach((btn) => {
   btn.addEventListener('click', async () => {
     const newProvider = btn.dataset.provider;
     if (newProvider === tunnelProvider) return;
-    const res = await window.api.tunnelSetProvider(newProvider);
-    tunnelProvider = res.provider || newProvider;
-    updateProviderUI();
+    try {
+      const res = await window.api.tunnelSetProvider(newProvider);
+      tunnelProvider = res.provider || newProvider;
+      updateProviderUI();
 
-    // Pull fresh state + settings for the new provider (domain may change).
-    const settings = await window.api.tunnelGetSettings();
-    tunnelDomain = settings.domain || '';
-    const tState = await window.api.tunnelState();
-    if (tunnelProvider === 'tailscale' && tState.domain) {
-      tunnelDomain = tState.domain;
+      // Pull fresh state + settings for the new provider (domain may change).
+      const [settings, tState] = await Promise.all([
+        window.api.tunnelGetSettings(),
+        window.api.tunnelState(),
+      ]);
+      tunnelDomain = settings.domain || '';
+      if (tunnelProvider === 'tailscale' && tState.domain) {
+        tunnelDomain = tState.domain;
+      }
+      updateDomainDisplay();
+      updateTunnelUI(tState.status);
+      await renderFeeds({ useCache: true });
+      if (tunnelWizard.style.display !== 'none') {
+        runSetupChecks();
+      }
+      toast(`Switched to ${newProvider === 'tailscale' ? 'Tailscale' : 'Cloudflare'}`, 'success');
+    } catch (err) {
+      toast('Failed to switch tunnel provider: ' + (err.message || err), 'error');
     }
-    updateDomainDisplay();
-    updateTunnelUI(tState.status);
-    updateTunnelUrls();
-    await renderFeeds();
-    if (tunnelWizard.style.display !== 'none') {
-      runSetupChecks();
-    }
-    toast(`Switched to ${newProvider === 'tailscale' ? 'Tailscale' : 'Cloudflare'}`, 'success');
   });
 });
 
 function tokenQueryString(prefix) {
   if (!feedToken) return '';
-  return prefix + 'token=' + feedToken;
+  return prefix + 'token=' + encodeURIComponent(feedToken);
 }
 
-function updateTunnelUrls() {
+function updateTunnelUrls({ skipRemoteWeb = false } = {}) {
   const urlsEl = $('#tunnel-urls');
   if (!urlsEl) return;
   const tokenSuffix = tokenQueryString('?');
@@ -347,7 +379,9 @@ function updateTunnelUrls() {
       }
     });
   }
-  updateRemoteWebUI();
+  if (!skipRemoteWeb) {
+    updateRemoteWebUI();
+  }
 }
 
 function updatePlatformLoginUI(platform, loggedIn) {
@@ -507,7 +541,7 @@ if (feedSearchInput) {
     if (btnClearSearch) {
       btnClearSearch.style.display = feedSearchInput.value ? 'flex' : 'none';
     }
-    renderFeeds();
+    renderFeeds({ useCache: true });
   });
 
   feedSearchInput.addEventListener('keydown', (e) => {
@@ -516,7 +550,7 @@ if (feedSearchInput) {
       feedSearchQuery = '';
       if (btnClearSearch) btnClearSearch.style.display = 'none';
       feedSearchInput.blur();
-      renderFeeds();
+      renderFeeds({ useCache: true });
     }
   });
 }
@@ -528,14 +562,49 @@ if (btnClearSearch) {
       feedSearchQuery = '';
       btnClearSearch.style.display = 'none';
       feedSearchInput.focus();
-      renderFeeds();
+      renderFeeds({ useCache: true });
     }
   });
 }
 
-// Global shortcut: press '/' or 'Cmd+F' / 'Ctrl+F' to focus feed searchbar
+function isAnyModalOpen() {
+  return Boolean(
+    publicAccessOpen ||
+    (redditModalOverlay && redditModalOverlay.style.display !== 'none') ||
+    (telegramModalOverlay && telegramModalOverlay.style.display !== 'none') ||
+    (calendarModalOverlay && calendarModalOverlay.style.display !== 'none') ||
+    (reconfigureModalOverlay && reconfigureModalOverlay.style.display !== 'none')
+  );
+}
+
+// Global shortcuts: Escape closes active modal/overlay; '/' or Cmd/Ctrl+F focuses feed searchbar
 document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    if (reconfigureModalOverlay && reconfigureModalOverlay.style.display !== 'none') {
+      closeReconfigureModal();
+      return;
+    }
+    if (calendarModalOverlay && calendarModalOverlay.style.display !== 'none') {
+      closeCalendarModal();
+      return;
+    }
+    if (telegramModalOverlay && telegramModalOverlay.style.display !== 'none') {
+      closeTelegramModal();
+      return;
+    }
+    if (redditModalOverlay && redditModalOverlay.style.display !== 'none') {
+      closeRedditModal();
+      return;
+    }
+    if (publicAccessOpen) {
+      publicAccessOpen = false;
+      publicAccessOverlay.style.display = 'none';
+      return;
+    }
+  }
+
   if (
+    !isAnyModalOpen() &&
     ((e.key === '/' && document.activeElement?.tagName !== 'INPUT' && document.activeElement?.tagName !== 'TEXTAREA') ||
      ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f')) &&
     feedSearchInput &&
@@ -565,10 +634,14 @@ document.addEventListener('click', (e) => {
 });
 
 btnNotifClear.addEventListener('click', async () => {
-  notifications = await window.api.clearNotifications();
-  renderNotifications();
-  if (!document.querySelector('.feed-edit-container')) {
-    renderFeeds();
+  try {
+    notifications = await window.api.clearNotifications();
+    renderNotifications();
+    if (!document.querySelector('.feed-edit-container')) {
+      renderFeeds({ useCache: true });
+    }
+  } catch (err) {
+    toast('Failed to clear notifications: ' + (err.message || err), 'error');
   }
 });
 
@@ -587,13 +660,6 @@ btnCloseOverlay.addEventListener('click', () => {
 
 publicAccessOverlay.addEventListener('click', (e) => {
   if (e.target === publicAccessOverlay) {
-    publicAccessOpen = false;
-    publicAccessOverlay.style.display = 'none';
-  }
-});
-
-document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && publicAccessOpen) {
     publicAccessOpen = false;
     publicAccessOverlay.style.display = 'none';
   }
@@ -626,7 +692,7 @@ function renderNotifications() {
     return;
   }
 
-  notifList.innerHTML = '';
+  const fragment = document.createDocumentFragment();
   for (const n of notifications) {
     const item = document.createElement('div');
     item.className = 'notif-item' + (n.resolved ? ' resolved' : '');
@@ -636,29 +702,35 @@ function renderNotifications() {
       <span class="notif-icon">${icon}</span>
       <div class="notif-body">
         <div class="notif-message">${escapeHtml(n.message)}</div>
-        <div class="notif-time">${timeStr}</div>
+        <div class="notif-time">${escapeHtml(timeStr)}</div>
       </div>
       ${!n.resolved ? '<button class="notif-dismiss" title="Dismiss">✕</button>' : ''}
     `;
     if (!n.resolved) {
       item.querySelector('.notif-dismiss').addEventListener('click', async (e) => {
         e.stopPropagation();
-        notifications = await window.api.resolveNotification(n.id);
-        renderNotifications();
-        if (!document.querySelector('.feed-edit-container')) {
-          renderFeeds();
+        try {
+          notifications = await window.api.resolveNotification(n.id);
+          renderNotifications();
+          if (!document.querySelector('.feed-edit-container')) {
+            renderFeeds({ useCache: true });
+          }
+        } catch (err) {
+          toast('Failed to dismiss notification: ' + (err.message || err), 'error');
         }
       });
     }
-    notifList.appendChild(item);
+    fragment.appendChild(item);
   }
+  notifList.innerHTML = '';
+  notifList.appendChild(fragment);
 }
 
 function formatNotifTime(iso) {
   if (!iso) return '';
   const d = new Date(iso);
-  const now = new Date();
-  const diff = now - d;
+  if (Number.isNaN(d.getTime())) return '';
+  const diff = Date.now() - d.getTime();
   const mins = Math.floor(diff / 60000);
   if (mins < 1) return 'just now';
   if (mins < 60) return `${mins}m ago`;
@@ -671,19 +743,24 @@ function formatNotifTime(iso) {
 
 // Tunnel controls
 btnTunnelToggle.addEventListener('click', async () => {
-  const state = await window.api.tunnelState();
-  if (state.status === 'running' || state.status === 'starting') {
-    updateTunnelUI('stopped');
-    toast('Tunnel stopped', 'success');
-    await window.api.tunnelStop();
-  } else {
-    updateTunnelUI('starting');
-    toast('Starting tunnel…', 'success');
-    const result = await window.api.tunnelStart();
-    if (result && result.status === 'error') {
-      updateTunnelUI('error');
-      toast('Tunnel failed: ' + (result.error || 'Unknown error'), 'error');
+  try {
+    const state = await window.api.tunnelState();
+    if (state.status === 'running' || state.status === 'starting') {
+      updateTunnelUI('stopped');
+      toast('Tunnel stopped', 'success');
+      await window.api.tunnelStop();
+    } else {
+      updateTunnelUI('starting');
+      toast('Starting tunnel…', 'success');
+      const result = await window.api.tunnelStart();
+      if (result && result.status === 'error') {
+        updateTunnelUI('error');
+        toast('Tunnel failed: ' + (result.error || 'Unknown error'), 'error');
+      }
     }
+  } catch (err) {
+    updateTunnelUI('error');
+    toast('Tunnel action failed: ' + (err.message || err), 'error');
   }
 });
 
@@ -701,17 +778,21 @@ btnTunnelSetup.addEventListener('click', () => {
 const btnSaveTunnelSettings = $('#btn-save-tunnel-settings');
 if (btnSaveTunnelSettings) {
   btnSaveTunnelSettings.addEventListener('click', async () => {
-    const domainInput = $('#tunnel-domain-input');
-    const tunnelNameInput = $('#tunnel-name-input');
-    const newDomain = (domainInput?.value || '').trim().replace(/^https?:\/\//, '').replace(/\/+$/, '');
-    const newTunnelName = (tunnelNameInput?.value || '').trim() || 'unsocial-tunnel';
-    await window.api.tunnelSaveSettings({ domain: newDomain, tunnelName: newTunnelName });
-    tunnelDomain = newDomain;
-    updateDomainDisplay();
-    updateTunnelUrls();
-    $('#wizard-tunnel-name').textContent = newTunnelName;
-    await renderFeeds();
-    toast('Tunnel settings saved!', 'success');
+    try {
+      const domainInput = $('#tunnel-domain-input');
+      const tunnelNameInput = $('#tunnel-name-input');
+      const newDomain = (domainInput?.value || '').trim().replace(/^https?:\/\//, '').replace(/\/+$/, '');
+      const newTunnelName = (tunnelNameInput?.value || '').trim() || 'unsocial-tunnel';
+      await window.api.tunnelSaveSettings({ domain: newDomain, tunnelName: newTunnelName });
+      tunnelDomain = newDomain;
+      updateDomainDisplay();
+      updateTunnelUrls();
+      $('#wizard-tunnel-name').textContent = newTunnelName;
+      await renderFeeds({ useCache: true });
+      toast('Tunnel settings saved!', 'success');
+    } catch (err) {
+      toast('Failed to save tunnel settings: ' + (err.message || err), 'error');
+    }
   });
 }
 
@@ -738,12 +819,19 @@ if (btnTsLogin) {
   btnTsLogin.addEventListener('click', async () => {
     btnTsLogin.disabled = true;
     btnTsLogin.textContent = '⏳ Opening login…';
-    const r = await window.api.tunnelRunSetup('login');
-    $('#step-ts-login-status').textContent = r.success ? '✓ Done' : '✗ ' + truncate(r.output || 'Failed', 80);
-    $('#step-ts-login-status').className = 'step-status ' + (r.success ? 'ok' : 'fail');
-    btnTsLogin.disabled = false;
-    btnTsLogin.textContent = 'Run Login';
-    if (r.success) runSetupChecks();
+    try {
+      const r = await window.api.tunnelRunSetup('login');
+      const ok = Boolean(r?.success);
+      $('#step-ts-login-status').textContent = ok ? '✓ Done' : '✗ ' + truncate(r?.output || 'Failed', 80);
+      $('#step-ts-login-status').className = 'step-status ' + (ok ? 'ok' : 'fail');
+      if (ok) runSetupChecks();
+    } catch (err) {
+      $('#step-ts-login-status').textContent = '✗ ' + truncate(err?.message || 'Failed', 80);
+      $('#step-ts-login-status').className = 'step-status fail';
+    } finally {
+      btnTsLogin.disabled = false;
+      btnTsLogin.textContent = 'Run Login';
+    }
   });
 }
 
@@ -751,27 +839,33 @@ if (btnTsVerify) {
   btnTsVerify.addEventListener('click', async () => {
     btnTsVerify.disabled = true;
     btnTsVerify.textContent = '⏳ Checking…';
-    const setup = await window.api.tunnelCheckSetup();
     const statusEl = $('#step-ts-verify-status');
-    if (setup.exists) {
-      statusEl.textContent = '✓ Ready';
-      statusEl.className = 'step-status ok';
-      $('#wizard-ts-step-verify').classList.add('done');
-      $('#wizard-ts-step-enable').classList.add('done');
-      $('#step-ts-enable-status').textContent = '✓ Funnel allowed';
-      $('#step-ts-enable-status').className = 'step-status ok';
-      if (setup.hostname) {
-        tunnelDomain = setup.hostname;
-        updateDomainDisplay();
-        updateTunnelUrls();
-        renderFeeds();
+    try {
+      const setup = await window.api.tunnelCheckSetup();
+      if (setup?.exists) {
+        statusEl.textContent = '✓ Ready';
+        statusEl.className = 'step-status ok';
+        $('#wizard-ts-step-verify').classList.add('done');
+        $('#wizard-ts-step-enable').classList.add('done');
+        $('#step-ts-enable-status').textContent = '✓ Funnel allowed';
+        $('#step-ts-enable-status').className = 'step-status ok';
+        if (setup.hostname) {
+          tunnelDomain = setup.hostname;
+          updateDomainDisplay();
+          updateTunnelUrls();
+          renderFeeds({ useCache: true });
+        }
+      } else {
+        statusEl.textContent = '✗ ' + truncate(setup?.output || 'Funnel not configured', 80);
+        statusEl.className = 'step-status fail';
       }
-    } else {
-      statusEl.textContent = '✗ ' + truncate(setup.output || 'Funnel not configured', 80);
+    } catch (err) {
+      statusEl.textContent = '✗ ' + truncate(err?.message || 'Check failed', 80);
       statusEl.className = 'step-status fail';
+    } finally {
+      btnTsVerify.disabled = false;
+      btnTsVerify.textContent = 'Verify';
     }
-    btnTsVerify.disabled = false;
-    btnTsVerify.textContent = 'Verify';
   });
 }
 
@@ -783,7 +877,7 @@ const btnTokenGenerate = $('#btn-token-generate');
 const btnTokenCopy = $('#btn-token-copy');
 const btnTokenClear = $('#btn-token-clear');
 
-function updateTokenUI() {
+function updateTokenUI({ skipUrls = false } = {}) {
   if (feedToken) {
     tokenDisplay.value = feedToken;
     tokenStatus.textContent = 'Enabled';
@@ -798,14 +892,20 @@ function updateTokenUI() {
     btnTokenClear.style.display = 'none';
     btnTokenCopy.style.display = 'none';
   }
-  updateTunnelUrls();
+  if (!skipUrls) {
+    updateTunnelUrls();
+  }
 }
 
 btnTokenGenerate.addEventListener('click', async () => {
-  feedToken = await window.api.generateFeedToken();
-  updateTokenUI();
-  await renderFeeds();
-  toast('Token generated — feed URLs now require authentication', 'success');
+  try {
+    feedToken = await window.api.generateFeedToken();
+    updateTokenUI();
+    await renderFeeds({ useCache: true });
+    toast('Token generated — feed URLs now require authentication', 'success');
+  } catch (err) {
+    toast('Failed to generate token: ' + (err.message || err), 'error');
+  }
 });
 
 btnTokenCopy.addEventListener('click', () => {
@@ -817,23 +917,31 @@ btnTokenCopy.addEventListener('click', () => {
 
 btnTokenClear.addEventListener('click', async () => {
   if (!confirm('Remove authentication token? All feed URLs will become publicly accessible.')) return;
-  feedToken = '';
-  await window.api.setFeedToken('');
-  updateTokenUI();
-  await renderFeeds();
-  toast('Token removed — feeds are now public', 'success');
+  try {
+    feedToken = '';
+    await window.api.setFeedToken('');
+    updateTokenUI();
+    await renderFeeds({ useCache: true });
+    toast('Token removed — feeds are now public', 'success');
+  } catch (err) {
+    toast('Failed to clear token: ' + (err.message || err), 'error');
+  }
 });
 
 const btnSaveFeedPublicBase = $('#btn-save-feed-public-base');
 if (btnSaveFeedPublicBase) {
   btnSaveFeedPublicBase.addEventListener('click', async () => {
-    const inp = $('#feed-public-base-input');
-    await window.api.setFeedPublicBaseUrl((inp && inp.value) || '');
-    if (inp) inp.value = await window.api.getFeedPublicBaseUrl();
-    resolvedFeedBase = await window.api.getResolvedFeedBaseUrl();
-    updateTunnelUrls();
-    await renderFeeds();
-    toast('LAN base URL saved. Refresh feeds to rewrite RSS/Atom files.', 'success');
+    try {
+      const inp = $('#feed-public-base-input');
+      await window.api.setFeedPublicBaseUrl((inp && inp.value) || '');
+      if (inp) inp.value = await window.api.getFeedPublicBaseUrl();
+      resolvedFeedBase = await window.api.getResolvedFeedBaseUrl();
+      updateTunnelUrls();
+      await renderFeeds({ useCache: true });
+      toast('LAN base URL saved. Refresh feeds to rewrite RSS/Atom files.', 'success');
+    } catch (err) {
+      toast('Failed to save LAN base URL: ' + (err.message || err), 'error');
+    }
   });
 }
 
@@ -874,11 +982,15 @@ async function updateRemoteWebUI() {
 const btnResetRemoteWebUrl = $('#btn-reset-remote-web-url');
 if (btnResetRemoteWebUrl) {
   btnResetRemoteWebUrl.addEventListener('click', async () => {
-    if (remoteWebUrlDisplay) {
-      remoteWebUrlDisplay.value = defaultRemoteWebUrl || '';
+    try {
+      if (remoteWebUrlDisplay) {
+        remoteWebUrlDisplay.value = defaultRemoteWebUrl || '';
+      }
+      await window.api.setRemoteAuthSettings({ webUrl: defaultRemoteWebUrl });
+      toast('Web URL reset to default', 'success');
+    } catch (err) {
+      toast('Failed to reset Web URL: ' + (err.message || err), 'error');
     }
-    await window.api.setRemoteAuthSettings({ webUrl: defaultRemoteWebUrl });
-    toast('Web URL reset to default', 'success');
   });
 }
 
@@ -891,22 +1003,30 @@ if (btnSaveRemoteAuth) {
       toast('Please provide a password to protect remote access', 'error');
       return;
     }
-    await window.api.setRemoteAuthSettings({ username, password, webUrl });
-    if (remoteAuthSaveStatus) {
-      remoteAuthSaveStatus.style.display = 'inline';
-      setTimeout(() => {
-        remoteAuthSaveStatus.style.display = 'none';
-      }, 2500);
+    try {
+      await window.api.setRemoteAuthSettings({ username, password, webUrl });
+      if (remoteAuthSaveStatus) {
+        remoteAuthSaveStatus.style.display = 'inline';
+        setTimeout(() => {
+          remoteAuthSaveStatus.style.display = 'none';
+        }, 2500);
+      }
+      toast('Remote credentials & URL saved successfully!', 'success');
+    } catch (err) {
+      toast('Failed to save remote credentials: ' + (err.message || err), 'error');
     }
-    toast('Remote credentials & URL saved successfully!', 'success');
   });
 }
 
 if (btnGenerateRemotePassword) {
   btnGenerateRemotePassword.addEventListener('click', async () => {
-    const newPass = await window.api.generateRemotePassword();
-    if (remotePasswordInput) remotePasswordInput.value = newPass;
-    toast('New secure password generated & saved!', 'success');
+    try {
+      const newPass = await window.api.generateRemotePassword();
+      if (remotePasswordInput) remotePasswordInput.value = newPass;
+      toast('New secure password generated & saved!', 'success');
+    } catch (err) {
+      toast('Failed to generate password: ' + (err.message || err), 'error');
+    }
   });
 }
 
@@ -932,33 +1052,56 @@ if (btnOpenRemoteWebUrl) {
 btnCfLogin.addEventListener('click', async () => {
   btnCfLogin.disabled = true;
   btnCfLogin.textContent = '⏳ Running…';
-  const r = await window.api.tunnelRunSetup('login');
-  $('#step-login-status').textContent = r.success ? '✓ Done' : '✗ Failed';
-  $('#step-login-status').className = 'step-status ' + (r.success ? 'ok' : 'fail');
-  btnCfLogin.disabled = false;
-  btnCfLogin.textContent = 'Run Login';
-  if (r.success) runSetupChecks();
+  try {
+    const r = await window.api.tunnelRunSetup('login');
+    const ok = Boolean(r?.success);
+    $('#step-login-status').textContent = ok ? '✓ Done' : '✗ Failed';
+    $('#step-login-status').className = 'step-status ' + (ok ? 'ok' : 'fail');
+    if (ok) runSetupChecks();
+  } catch (_) {
+    $('#step-login-status').textContent = '✗ Failed';
+    $('#step-login-status').className = 'step-status fail';
+  } finally {
+    btnCfLogin.disabled = false;
+    btnCfLogin.textContent = 'Run Login';
+  }
 });
 
 btnCfCreate.addEventListener('click', async () => {
   btnCfCreate.disabled = true;
   btnCfCreate.textContent = '⏳ Creating…';
-  const r = await window.api.tunnelRunSetup('create');
-  $('#step-create-status').textContent = r.success ? '✓ Created' : r.output.includes('already exists') ? '✓ Already exists' : '✗ Failed';
-  $('#step-create-status').className = 'step-status ' + (r.success || r.output.includes('already exists') ? 'ok' : 'fail');
-  btnCfCreate.disabled = false;
-  btnCfCreate.textContent = 'Create Tunnel';
-  runSetupChecks();
+  try {
+    const r = await window.api.tunnelRunSetup('create');
+    const out = String(r?.output || '');
+    const alreadyExists = out.includes('already exists');
+    $('#step-create-status').textContent = r?.success ? '✓ Created' : alreadyExists ? '✓ Already exists' : '✗ Failed';
+    $('#step-create-status').className = 'step-status ' + (r?.success || alreadyExists ? 'ok' : 'fail');
+    runSetupChecks();
+  } catch (_) {
+    $('#step-create-status').textContent = '✗ Failed';
+    $('#step-create-status').className = 'step-status fail';
+  } finally {
+    btnCfCreate.disabled = false;
+    btnCfCreate.textContent = 'Create Tunnel';
+  }
 });
 
 btnCfDns.addEventListener('click', async () => {
   btnCfDns.disabled = true;
   btnCfDns.textContent = '⏳ Routing…';
-  const r = await window.api.tunnelRunSetup('dns');
-  $('#step-dns-status').textContent = r.success ? '✓ Routed' : r.output.includes('already exists') ? '✓ Already routed' : '✗ Failed';
-  $('#step-dns-status').className = 'step-status ' + (r.success || r.output.includes('already exists') ? 'ok' : 'fail');
-  btnCfDns.disabled = false;
-  btnCfDns.textContent = 'Route DNS';
+  try {
+    const r = await window.api.tunnelRunSetup('dns');
+    const out = String(r?.output || '');
+    const alreadyExists = out.includes('already exists');
+    $('#step-dns-status').textContent = r?.success ? '✓ Routed' : alreadyExists ? '✓ Already routed' : '✗ Failed';
+    $('#step-dns-status').className = 'step-status ' + (r?.success || alreadyExists ? 'ok' : 'fail');
+  } catch (_) {
+    $('#step-dns-status').textContent = '✗ Failed';
+    $('#step-dns-status').className = 'step-status fail';
+  } finally {
+    btnCfDns.disabled = false;
+    btnCfDns.textContent = 'Route DNS';
+  }
 });
 
 async function runSetupChecks() {
@@ -1104,12 +1247,23 @@ async function addFeed() {
 
 // ── Feed Issue Detection ────────────────────────────────────────────────
 
+function escapeRegExp(str) {
+  return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function matchesNotificationUsername(message, username) {
+  if (!message || !username) return false;
+  const re = new RegExp(`@${escapeRegExp(username)}(?![\\w./-])`);
+  return re.test(message);
+}
+
 function getFeedIssueInfo(feed) {
   const platform = feed.platform || 'instagram';
-  const lastCheckedMs = feed.lastChecked ? new Date(feed.lastChecked).getTime() : 0;
+  const parsedLastChecked = feed.lastChecked ? new Date(feed.lastChecked).getTime() : 0;
+  const lastCheckedMs = Number.isNaN(parsedLastChecked) ? 0 : parsedLastChecked;
   const staleThresholdMs = feed.boosted ? 2 * 60 * 60 * 1000 : 6 * 60 * 60 * 1000;
   const isStale = (Date.now() - lastCheckedMs) > staleThresholdMs;
-  const hasError = notifications.some(n => !n.resolved && n.type === 'error' && n.message.includes(`@${feed.username}`));
+  const hasError = notifications.some(n => !n.resolved && n.type === 'error' && matchesNotificationUsername(n.message, feed.username));
   const isPrivateTgFeed = platform === 'telegram' && Boolean(feed.isPrivate || String(feed.username || '').startsWith('c/') || String(feed.username || '').startsWith('invite/'));
   const customNeedsRelogin = platform === 'custom' && Boolean(feed.loginError || feed.loginPaused || (feed.usesLogin && feed.loggedIn === false));
   const customHasError = platform === 'custom' && Boolean(feed.lastError);
@@ -1135,8 +1289,22 @@ function getFeedIssueInfo(feed) {
 
 // ── Render Feeds ────────────────────────────────────────────────────────
 
-async function renderFeeds() {
-  const feeds = await window.api.getFeeds();
+async function renderFeeds({ useCache = false } = {}) {
+  const seq = ++renderFeedsSeq;
+  let feeds;
+  if (useCache && Array.isArray(cachedFeeds)) {
+    feeds = cachedFeeds;
+  } else {
+    try {
+      const fetched = await window.api.getFeeds();
+      if (seq !== renderFeedsSeq) return;
+      feeds = Array.isArray(fetched) ? fetched : [];
+      cachedFeeds = feeds;
+    } catch (err) {
+      console.error('Failed to load feeds:', err);
+      return;
+    }
+  }
 
   feedCount.textContent = `${feeds.length} feed${feeds.length !== 1 ? 's' : ''}`;
 
@@ -1160,8 +1328,10 @@ async function renderFeeds() {
     return u.includes(query) || a.includes(query) || p.includes(query) || url.includes(query) || fullUrl.includes(query);
   }) : feeds;
 
-  // Group feeds by category
+  // Group feeds by category and precompute issue info once per feed
   const groups = {};
+  const issueInfoByFeed = new Map();
+  const issueFeeds = [];
   const groupOrder = ['Telegram', 'Reddit', 'Calendar', 'Instagram', 'Twitter', 'Facebook', 'LinkedIn', 'Custom', 'Text'];
   for (const feed of filteredFeeds) {
     const platform = feed.platform || 'instagram';
@@ -1175,10 +1345,13 @@ async function renderFeeds() {
       platform === 'custom' ? 'Custom' : 'Instagram';
     if (!groups[category]) groups[category] = [];
     groups[category].push(feed);
-  }
 
-  // Feeds with issues (stale, errored, logged-out platform, or custom feed needing re-login)
-  const issueFeeds = filteredFeeds.filter(feed => getFeedIssueInfo(feed).hasIssue);
+    const issueInfo = getFeedIssueInfo(feed);
+    issueInfoByFeed.set(feed, issueInfo);
+    if (issueInfo.hasIssue) {
+      issueFeeds.push(feed);
+    }
+  }
 
   // Render in defined order, then any extras
   const orderedCategories = groupOrder.filter(c => groups[c]);
@@ -1192,8 +1365,8 @@ async function renderFeeds() {
   }
 
   // Render category tabs into #feed-tabs (or fallback to feedTabsBar)
-  const tabsContainer = $('#feed-tabs') || feedTabsBar;
-  tabsContainer.innerHTML = '';
+  const tabsContainer = feedTabs || feedTabsBar;
+  const tabsFragment = document.createDocumentFragment();
 
   // "All" tab first
   const allTab = document.createElement('button');
@@ -1205,23 +1378,23 @@ async function renderFeeds() {
   `;
   allTab.addEventListener('click', () => {
     activeGroup = 'All';
-    renderFeeds();
+    renderFeeds({ useCache: true });
   });
-  tabsContainer.appendChild(allTab);
+  tabsFragment.appendChild(allTab);
 
   for (const category of orderedCategories) {
     const tab = document.createElement('button');
     tab.type = 'button';
     tab.className = 'feed-tab' + (category === activeGroup ? ' is-active' : '');
     tab.innerHTML = `
-      <span class="feed-tab-label">${category}</span>
+      <span class="feed-tab-label">${escapeHtml(category)}</span>
       <span class="feed-group-count">${groups[category].length}</span>
     `;
     tab.addEventListener('click', () => {
       activeGroup = category;
-      renderFeeds();
+      renderFeeds({ useCache: true });
     });
-    tabsContainer.appendChild(tab);
+    tabsFragment.appendChild(tab);
   }
 
   // "Issues" tab at the end — only shown when there are feeds with issues
@@ -1236,10 +1409,13 @@ async function renderFeeds() {
     `;
     issuesTab.addEventListener('click', () => {
       activeGroup = 'Issues';
-      renderFeeds();
+      renderFeeds({ useCache: true });
     });
-    tabsContainer.appendChild(issuesTab);
+    tabsFragment.appendChild(issuesTab);
   }
+
+  tabsContainer.innerHTML = '';
+  tabsContainer.appendChild(tabsFragment);
 
   feedsList.innerHTML = '';
 
@@ -1260,7 +1436,7 @@ async function renderFeeds() {
         if (btnClearSearch) btnClearSearch.style.display = 'none';
         feedSearchInput.focus();
       }
-      renderFeeds();
+      renderFeeds({ useCache: true });
     });
     feedsList.appendChild(searchEmpty);
     return;
@@ -1275,17 +1451,18 @@ async function renderFeeds() {
       ? issueFeeds
       : (groups[activeGroup] || []);
   for (const feed of feedsToShow) {
-    const card = buildFeedCard(feed);
+    const card = buildFeedCard(feed, issueInfoByFeed.get(feed));
     activeFeedsGrid.appendChild(card);
   }
 
   feedsList.appendChild(activeFeedsGrid);
 }
 
-function buildFeedCard(feed) {
+function buildFeedCard(feed, precomputedIssueInfo = null) {
     const card = document.createElement('div');
     card.className = 'feed-card';
-    card.dataset.username = feed.username;
+    const usernameStr = String(feed.username || '');
+    card.dataset.username = usernameStr;
     const platform = feed.platform || 'instagram';
     card.dataset.platform = platform;
 
@@ -1295,7 +1472,7 @@ function buildFeedCard(feed) {
       isPrivateTgFeed,
       customNeedsRelogin,
       customHasError,
-    } = getFeedIssueInfo(feed);
+    } = precomputedIssueInfo || getFeedIssueInfo(feed);
     if (hasIssue) {
       card.classList.add('feed-stale');
     }
@@ -1320,8 +1497,8 @@ function buildFeedCard(feed) {
                   : platform === 'custom'
                     ? (customFavicon || customFallbackLogo)
                     : 'https://cdn-icons-png.flaticon.com/512/2111/2111463.png';
-    const isGroup = feed.username.startsWith('groups/');
-    const isEvent = feed.username.startsWith('events/') || feed.username === 'events';
+    const isGroup = usernameStr.startsWith('groups/');
+    const isEvent = usernameStr.startsWith('events/') || usernameStr === 'events';
     const platformLabel = platform === 'telegram' ? (isPrivateTgFeed ? 'Telegram Private' : 'Telegram') :
                           platform === 'reddit' ? 'Reddit' :
                           platform === 'calendar' ? (feed.calendarProviderLabel || 'Calendar') :
@@ -1330,10 +1507,15 @@ function buildFeedCard(feed) {
                           platform === 'linkedin' ? 'LinkedIn' :
                           platform === 'txt' ? 'Text' :
                           platform === 'custom' ? 'Custom' : 'Instagram';
-    const feedKey = feed.feedKey || feed.username.replace(/\//g, '-');
+    const feedKey = feed.feedKey || usernameStr.replace(/\//g, '-');
+    const domFeedId = `${platform}-${feedKey}`.replace(/[^a-zA-Z0-9_-]/g, '_');
     const tokenSuffix = tokenQueryString('?');
-    const publicUrl = `https://${tunnelDomain}/feed/${feedKey}${tokenSuffix}`;
+    const feedOrigin = tunnelDomain
+      ? `https://${tunnelDomain}`
+      : (resolvedFeedBase || `http://localhost:${serverPort}`);
+    const publicUrl = `${feedOrigin}/feed/${encodeURIComponent(feedKey)}${tokenSuffix}`;
     const timeAgo = formatTimeAgo(feed.lastChecked);
+    const avatarFallbackChar = escapeHtml((feed.alias || usernameStr).charAt(0).toUpperCase() || '@');
 
     const customLoginBadgeHtml = platform === 'custom'
       ? customNeedsRelogin
@@ -1366,12 +1548,12 @@ function buildFeedCard(feed) {
     card.innerHTML = `
       <div class="feed-card-header">
         <div class="feed-avatar">
-          <img src="${platformLogo}" alt="${platformLabel}" data-fallback="${platform === 'custom' ? customFallbackLogo : ''}" onerror="if(this.dataset.fallback && this.src !== this.dataset.fallback){this.src=this.dataset.fallback;return;}this.style.display='none';this.nextElementSibling.style.display=''">
-          <span style="display:none">${feed.alias?.charAt(0)?.toUpperCase() || '@'}</span>
+          <img src="${escapeHtml(platformLogo)}" alt="${escapeHtml(platformLabel)}" data-fallback="${platform === 'custom' ? escapeHtml(customFallbackLogo) : ''}" onerror="if(this.dataset.fallback && this.src !== this.dataset.fallback){this.src=this.dataset.fallback;return;}this.style.display='none';this.nextElementSibling.style.display=''">
+          <span style="display:none">${avatarFallbackChar}</span>
         </div>
         <div class="feed-info">
           <div class="feed-name">
-            <span class="feed-alias-text" title="${escapeHtml(feed.alias || feed.username)}">${escapeHtml(feed.alias || feed.username)}</span>
+            <span class="feed-alias-text" title="${escapeHtml(feed.alias || usernameStr)}">${escapeHtml(feed.alias || usernameStr)}</span>
           </div>
           ${badgesHtml ? `<div class="feed-badges">${badgesHtml}</div>` : ''}
         </div>
@@ -1388,10 +1570,10 @@ function buildFeedCard(feed) {
         <div class="feed-meta feed-meta-stats">
           <span>${feed.postCount || 0} ${platform === 'calendar' ? 'events' : 'posts'}</span>
           <span class="feed-meta-dot" aria-hidden="true">·</span>
-          <span>Updated ${timeAgo}</span>
+          <span>Updated ${escapeHtml(timeAgo)}</span>
         </div>
         <div class="feed-meta feed-meta-latest">
-          <span>Latest post ${formatTimeAgo(feed.latestPostDate)}</span>
+          <span>Latest post ${escapeHtml(formatTimeAgo(feed.latestPostDate))}</span>
         </div>
         ${(platform === 'custom' && (customNeedsRelogin || customHasError)) ? `
         <div class="feed-custom-error-banner">
@@ -1405,7 +1587,7 @@ function buildFeedCard(feed) {
         </div>
         ` : ''}
         <div class="feed-urls">
-          <a class="feed-url feed-url-public" title="Click to copy RSS URL">${publicUrl}</a>
+          <a class="feed-url feed-url-public" title="Click to copy RSS URL">${escapeHtml(publicUrl)}</a>
         </div>
       </div>
       <div class="feed-actions">
@@ -1417,7 +1599,7 @@ function buildFeedCard(feed) {
             </svg>
           </span>
         </button>
-        <button class="btn btn-outline btn-icon-action feed-action-btn btn-reconfigure${setupStateClass}" data-tooltip="${setupTooltip}" aria-label="${setupAriaLabel}">
+        <button class="btn btn-outline btn-icon-action feed-action-btn btn-reconfigure${setupStateClass}" data-tooltip="${escapeHtml(setupTooltip)}" aria-label="${escapeHtml(setupAriaLabel)}">
           <span class="btn-icon" aria-hidden="true">
             <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/>
@@ -1469,23 +1651,23 @@ function buildFeedCard(feed) {
       const feedInfo = card.querySelector('.feed-info');
       // If already in edit mode, toggle it off
       if (feedInfo.querySelector('.feed-edit-container')) {
-        await renderFeeds();
+        await renderFeeds({ useCache: true });
         return;
       }
 
-      const currentAlias = feed.alias || feed.username;
+      const currentAlias = feed.alias || usernameStr;
       const currentKeywords = (Array.isArray(feed.filterKeywords) ? feed.filterKeywords : []).join(', ');
 
       feedHeader.classList.add('is-editing');
       feedInfo.innerHTML = `
         <div class="feed-edit-container">
           <div class="feed-edit-row">
-            <label class="feed-edit-label" for="rename-input-${feedKey}">Feed Name</label>
-            <input type="text" id="rename-input-${feedKey}" class="rename-input" value="${escapeHtml(currentAlias)}" placeholder="Feed alias" />
+            <label class="feed-edit-label" for="rename-input-${domFeedId}">Feed Name</label>
+            <input type="text" id="rename-input-${domFeedId}" class="rename-input" value="${escapeHtml(currentAlias)}" placeholder="Feed alias" />
           </div>
           <div class="feed-edit-row feed-filter-row">
-            <label class="feed-edit-label" for="filter-input-${feedKey}">Exclude Titles Containing (words or phrases)</label>
-            <input type="text" id="filter-input-${feedKey}" class="feed-filter-input" value="${escapeHtml(currentKeywords)}" placeholder="e.g. sponsor, giveaway, breaking news (comma-separated)" />
+            <label class="feed-edit-label" for="filter-input-${domFeedId}">Exclude Titles Containing (words or phrases)</label>
+            <input type="text" id="filter-input-${domFeedId}" class="feed-filter-input" value="${escapeHtml(currentKeywords)}" placeholder="e.g. sponsor, giveaway, breaking news (comma-separated)" />
             <span class="feed-edit-hint">Articles with titles containing these words or whole phrases will be excluded from the generated RSS.</span>
           </div>
           ${platform === 'custom' ? `
@@ -1593,7 +1775,7 @@ function buildFeedCard(feed) {
       };
 
       saveBtn.addEventListener('click', doSave);
-      cancelBtn.addEventListener('click', () => renderFeeds());
+      cancelBtn.addEventListener('click', () => renderFeeds({ useCache: true }));
 
       const handleKey = (e) => {
         if (e.key === 'Enter') {
@@ -1601,7 +1783,7 @@ function buildFeedCard(feed) {
           doSave();
         } else if (e.key === 'Escape') {
           e.preventDefault();
-          renderFeeds();
+          renderFeeds({ useCache: true });
         }
       };
 
@@ -1690,10 +1872,15 @@ function buildFeedCard(feed) {
 
     card.querySelector('.btn-remove').addEventListener('click', async () => {
       if (!confirm(`Remove feed @${feed.username}?`)) return;
-      await window.api.removeFeed(feed.username, platform);
-      toast(`@${feed.username} removed`, 'success');
-      await renderFeeds();
-      window.focus();
+      try {
+        await window.api.removeFeed(feed.username, platform);
+        toast(`@${feed.username} removed`, 'success');
+        await renderFeeds();
+      } catch (err) {
+        toast(`Failed to remove @${feed.username}: ${err.message || err}`, 'error');
+      } finally {
+        window.focus();
+      }
     });
 
     if (platform === 'custom') {
@@ -1759,20 +1946,28 @@ function buildFeedCard(feed) {
             `• Click OK to clear site cookies & log out.\n` +
             `• Click Cancel to mark as a public feed (🔓 No Login required).`
           );
-          if (action) {
-            await window.api.logoutCustomFeed(feed.username);
-            toast(`Cleared site cookies for @${feed.username}`, 'info');
-            await renderFeeds();
-          } else {
-            await window.api.toggleCustomLogin(feed.username, false);
-            toast(`Marked @${feed.username} as public (no login)`, 'info');
-            await renderFeeds();
+          try {
+            if (action) {
+              await window.api.logoutCustomFeed(feed.username);
+              toast(`Cleared site cookies for @${feed.username}`, 'info');
+              await renderFeeds();
+            } else {
+              await window.api.toggleCustomLogin(feed.username, false);
+              toast(`Marked @${feed.username} as public (no login)`, 'info');
+              await renderFeeds();
+            }
+          } catch (err) {
+            toast(`Failed to update custom feed session: ${err.message || err}`, 'error');
           }
         } else {
           if (confirm(`Mark "${feedLabel}" as requiring login credentials (🔐 Uses Login)?`)) {
-            await window.api.toggleCustomLogin(feed.username, true);
-            toast(`Marked @${feed.username} as using login credentials`, 'success');
-            await renderFeeds();
+            try {
+              await window.api.toggleCustomLogin(feed.username, true);
+              toast(`Marked @${feed.username} as using login credentials`, 'success');
+              await renderFeeds();
+            } catch (err) {
+              toast(`Failed to update custom feed login state: ${err.message || err}`, 'error');
+            }
           }
         }
       };
@@ -1878,30 +2073,20 @@ async function exportOpml() {
 
 // ── Helpers ─────────────────────────────────────────────────────────────
 
-function setBtnLoading(btn, loading, loadingText) {
+function setBtnLoading(btn, loading) {
   if (!btn) return;
-  btn.classList.toggle('is-busy', loading);
-  if (loading) {
-    btn.disabled = true;
-    if (loadingText) {
-      const text = btn.querySelector('.btn-text');
-      if (text) text.textContent = loadingText;
+  const spinner = btn.querySelector('.btn-spinner');
+  const text = btn.querySelector('.btn-text');
+  btn.disabled = loading;
+  if (btn.classList.contains('btn-icon-action')) {
+    if (spinner) {
+      btn.classList.toggle('is-busy', loading);
     }
-    const spinner = btn.querySelector('.btn-spinner');
-    const text = btn.querySelector('.btn-text');
-    if (spinner) spinner.style.display = '';
-    if (text) text.style.display = 'none';
-  } else {
-    btn.disabled = false;
-    if (loadingText) {
-      const text = btn.querySelector('.btn-text');
-      if (text) text.textContent = loadingText;
-    }
-    const spinner = btn.querySelector('.btn-spinner');
-    const text = btn.querySelector('.btn-text');
-    if (spinner) spinner.style.display = 'none';
-    if (text) text.style.display = '';
+    return;
   }
+  btn.classList.toggle('is-busy', loading);
+  if (spinner) spinner.style.display = loading ? '' : 'none';
+  if (text) text.style.display = loading ? 'none' : '';
 }
 
 function pulseSuccess(btn) {
@@ -1923,7 +2108,9 @@ function copyToClipboard(text) {
 
 function formatTimeAgo(isoString) {
   if (!isoString) return 'never';
-  const diff = Date.now() - new Date(isoString).getTime();
+  const ts = new Date(isoString).getTime();
+  if (Number.isNaN(ts)) return 'never';
+  const diff = Date.now() - ts;
   const mins = Math.floor(diff / 60000);
   if (mins < 1) return 'just now';
   if (mins < 60) return `${mins}m ago`;
@@ -1934,9 +2121,12 @@ function formatTimeAgo(isoString) {
 }
 
 function escapeHtml(text) {
-  const div = document.createElement('div');
-  div.textContent = text;
-  return div.innerHTML;
+  return String(text ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 function toast(message, type = 'success') {
@@ -2375,12 +2565,6 @@ function setupRedditModal() {
     if (e.target === redditModalOverlay) closeRedditModal();
   });
 
-  window.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && redditModalOverlay.style.display !== 'none') {
-      closeRedditModal();
-    }
-  });
-
   // Tab buttons
   redditTypeTabs.forEach((tab) => {
     tab.addEventListener('click', () => {
@@ -2389,7 +2573,7 @@ function setupRedditModal() {
   });
 
   // Pill groups
-  function wirePillGroup(pills, dataAttr) {
+  function wirePillGroup(pills) {
     pills.forEach((pill) => {
       pill.addEventListener('click', () => {
         pills.forEach((p) => p.classList.remove('is-active'));
@@ -2399,11 +2583,11 @@ function setupRedditModal() {
     });
   }
 
-  wirePillGroup(redditSubSortPills, 'sort');
-  wirePillGroup(redditSubTimeframePills, 'time');
-  wirePillGroup(redditSearchSortPills, 'sort');
-  wirePillGroup(redditSearchTimeframePills, 'time');
-  wirePillGroup(redditUserSortPills, 'sort');
+  wirePillGroup(redditSubSortPills);
+  wirePillGroup(redditSubTimeframePills);
+  wirePillGroup(redditSearchSortPills);
+  wirePillGroup(redditSearchTimeframePills);
+  wirePillGroup(redditUserSortPills);
 
   // Input events
   redditSubName?.addEventListener('input', () => {
@@ -2468,17 +2652,24 @@ function setupRedditModal() {
     updateRedditBuilder();
   });
 
-  redditPasteUrl?.addEventListener('input', async () => {
+  let redditPasteDebounce = null;
+  let redditPasteSeq = 0;
+  redditPasteUrl?.addEventListener('input', () => {
+    updateRedditBuilder();
+    clearTimeout(redditPasteDebounce);
     const val = redditPasteUrl.value.trim();
-    if (val) {
+    const seq = ++redditPasteSeq;
+    if (!val) return;
+    redditPasteDebounce = setTimeout(async () => {
       try {
         const parsed = await window.api.parseRedditUrl(val);
-        if (parsed && parsed.alias && redditCustomAlias) {
+        if (seq !== redditPasteSeq) return;
+        if (parsed && parsed.alias && redditCustomAlias && !userCustomizedAlias) {
           redditCustomAlias.value = parsed.alias;
         }
       } catch (_) {}
-    }
-    updateRedditBuilder();
+      if (seq === redditPasteSeq) updateRedditBuilder();
+    }, 150);
   });
 
   redditCustomAlias?.addEventListener('input', () => {
@@ -2685,12 +2876,6 @@ function setupTelegramModal() {
     if (e.target === telegramModalOverlay) closeTelegramModal();
   });
 
-  window.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && telegramModalOverlay.style.display !== 'none') {
-      closeTelegramModal();
-    }
-  });
-
   telegramModeTabs.forEach((tab) => {
     tab.addEventListener('click', () => {
       switchTelegramTab(tab.dataset.mode);
@@ -2768,14 +2953,14 @@ function setupTelegramModal() {
     if (!rawTarget) {
       if (telegramModalError) {
         telegramModalError.textContent = activeTelegramTab === 'public'
-          ? 'Please enter a public Telegram channel URL or @handle (e.g. t.me/hesam_tone).'
+          ? 'Please enter a public Telegram channel URL or @handle (e.g. t.me/example_channel).'
           : 'Please enter a private channel link (e.g. https://t.me/c/123456789/1 or https://t.me/+InviteHash) or select one from your channels.';
         telegramModalError.style.display = 'block';
       }
       return;
     }
 
-    // If user typed a bare channel handle in the public tab (e.g. "hesam_tone" or "@hesam_tone"), normalize to t.me/<handle>
+    // If user typed a bare channel handle in the public tab (e.g. "example_channel" or "@example_channel"), normalize to t.me/<handle>
     if (activeTelegramTab === 'public' && !rawTarget.includes('/') && !rawTarget.startsWith('tg:')) {
       rawTarget = `https://t.me/${rawTarget.replace(/^@/, '')}`;
     }
@@ -2839,6 +3024,8 @@ const calendarModalError = $('#calendar-modal-error');
 
 let activeCalendarTab = 'online';
 let editingCalendarFeed = null;
+let calendarPreviewSeq = 0;
+let calendarPreviewDebounce = null;
 
 function switchCalendarTab(mode) {
   activeCalendarTab = mode;
@@ -2854,8 +3041,16 @@ function switchCalendarTab(mode) {
   updateCalendarPreview();
 }
 
+function scheduleCalendarPreview() {
+  clearTimeout(calendarPreviewDebounce);
+  calendarPreviewDebounce = setTimeout(() => {
+    updateCalendarPreview();
+  }, 150);
+}
+
 async function updateCalendarPreview() {
   if (!calendarPreviewCard || !calendarPreviewUrl) return;
+  const seq = ++calendarPreviewSeq;
   const raw = activeCalendarTab === 'online'
     ? (calendarUrlInput ? calendarUrlInput.value.trim() : '')
     : (calendarFileInput ? calendarFileInput.value.trim() : '');
@@ -2868,6 +3063,7 @@ async function updateCalendarPreview() {
 
   try {
     const parsed = await window.api.parseCalendarUrl(raw);
+    if (seq !== calendarPreviewSeq) return;
     if (parsed && parsed.fullUrl) {
       calendarPreviewCard.style.display = '';
       calendarPreviewUrl.textContent = `${parsed.calendarProviderLabel || 'Calendar'}: ${parsed.fullUrl}`;
@@ -2875,7 +3071,9 @@ async function updateCalendarPreview() {
       calendarPreviewCard.style.display = 'none';
     }
   } catch (_) {
-    calendarPreviewCard.style.display = 'none';
+    if (seq === calendarPreviewSeq) {
+      calendarPreviewCard.style.display = 'none';
+    }
   }
 }
 
@@ -2947,20 +3145,14 @@ function setupCalendarModal() {
     if (e.target === calendarModalOverlay) closeCalendarModal();
   });
 
-  window.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && calendarModalOverlay.style.display !== 'none') {
-      closeCalendarModal();
-    }
-  });
-
   calendarModeTabs.forEach((tab) => {
     tab.addEventListener('click', () => {
       switchCalendarTab(tab.dataset.mode);
     });
   });
 
-  calendarUrlInput?.addEventListener('input', () => updateCalendarPreview());
-  calendarFileInput?.addEventListener('input', () => updateCalendarPreview());
+  calendarUrlInput?.addEventListener('input', scheduleCalendarPreview);
+  calendarFileInput?.addEventListener('input', scheduleCalendarPreview);
 
   btnBrowseCalendarFile?.addEventListener('click', async () => {
     try {
@@ -3102,12 +3294,6 @@ function setupReconfigureModal() {
 
   reconfigureModalOverlay.addEventListener('click', (e) => {
     if (e.target === reconfigureModalOverlay) closeReconfigureModal();
-  });
-
-  window.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && reconfigureModalOverlay.style.display !== 'none') {
-      closeReconfigureModal();
-    }
   });
 
   const submitReconfigure = async () => {

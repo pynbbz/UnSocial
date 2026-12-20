@@ -16,16 +16,17 @@ async function scrapeTxtFile(url) {
   const text = await fetchText(url);
   const entries = parseChangelog(text, url);
 
-  // Derive a friendly name from the URL
+  // Derive a friendly name from the URL (without query/hash)
   let hostName = '';
+  let fileName = 'changelog.txt';
   try {
     const u = new URL(url);
     hostName = u.hostname.replace(/^www\./, '');
+    fileName = u.pathname.split('/').filter(Boolean).pop() || 'changelog.txt';
   } catch (_) {
     hostName = url;
+    fileName = String(url).split(/[?#]/)[0].split('/').pop() || 'changelog.txt';
   }
-
-  const fileName = url.split('/').pop() || 'changelog.txt';
 
   return {
     fullName: `${hostName} – ${fileName}`,
@@ -38,28 +39,46 @@ async function scrapeTxtFile(url) {
 
 function fetchText(url) {
   return new Promise((resolve, reject) => {
+    let settled = false;
+    let request = null;
+    let timer = null;
+
+    const finish = (err, value) => {
+      if (settled) return;
+      settled = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (err) reject(err);
+      else resolve(value);
+    };
+
     try {
-      const request = net.request(url);
-      let body = '';
+      request = net.request(url);
+      const chunks = [];
 
       request.on('response', (response) => {
-        // Follow redirects are handled automatically by net.request
         if (response.statusCode >= 400) {
-          reject(new Error(`HTTP ${response.statusCode} fetching ${url}`));
+          try { request.abort(); } catch (_) {}
+          finish(new Error(`HTTP ${response.statusCode} fetching ${url}`));
           return;
         }
         response.on('data', (chunk) => {
-          body += chunk.toString('utf-8');
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
         });
-        response.on('end', () => resolve(body));
-        response.on('error', (err) => reject(err));
+        response.on('end', () => finish(null, Buffer.concat(chunks).toString('utf-8')));
+        response.on('error', (err) => finish(err));
       });
 
-      request.on('error', (err) => reject(new Error(`Network error fetching ${url}: ${err.message}`)));
-      setTimeout(() => reject(new Error(`Timeout fetching ${url}`)), 15000);
+      request.on('error', (err) => finish(new Error(`Network error fetching ${url}: ${err.message}`)));
+      timer = setTimeout(() => {
+        try { if (request) request.abort(); } catch (_) {}
+        finish(new Error(`Timeout fetching ${url}`));
+      }, 15000);
       request.end();
     } catch (err) {
-      reject(err);
+      finish(err);
     }
   });
 }
@@ -112,33 +131,42 @@ function parseDateString(raw) {
     if (m !== undefined) return new Date(+mdy[3], m, +mdy[2]);
   }
 
-  // Fallback: let JS try
-  const d = new Date(cleaned);
-  return isNaN(d.getTime()) ? null : d;
+  // Fallback: let JS try only if string contains a 4-digit year
+  if (/\b\d{4}\b/.test(cleaned)) {
+    const d = new Date(cleaned);
+    if (!isNaN(d.getTime())) return d;
+  }
+  return null;
 }
 
 function parseChangelog(text, sourceUrl) {
   const lines = text.split(/\r?\n/);
   const entries = [];
   let current = null;
+  const versionCounts = new Map();
 
   for (const line of lines) {
     const versionMatch = line.match(VERSION_LINE_RE);
-    if (versionMatch) {
-      // Save previous entry
+    const parsedDate = versionMatch ? parseDateString(versionMatch[2]) : null;
+
+    // Require a valid date on version headers when already inside an entry so
+    // numbered body lines like "1 - Fixed bug" don't falsely split entries.
+    if (versionMatch && (parsedDate || !current)) {
       if (current) entries.push(current);
 
       const version = versionMatch[1];
-      const dateRaw = versionMatch[2];
-      const date = parseDateString(dateRaw);
+      const seenCount = (versionCounts.get(version) || 0) + 1;
+      versionCounts.set(version, seenCount);
+      const uniqueAnchor = seenCount > 1 ? `${version}-${seenCount}` : version;
 
       current = {
+        id: uniqueAnchor,
         version,
         title: line.trim(),
         bodyLines: [],
-        timestamp: date ? date.toISOString() : new Date().toISOString(),
-        timestampEstimated: !date,
-        permalink: `${sourceUrl}#${encodeURIComponent(version)}`,
+        timestamp: parsedDate ? parsedDate.toISOString() : new Date().toISOString(),
+        timestampEstimated: !parsedDate,
+        permalink: `${sourceUrl}#${encodeURIComponent(uniqueAnchor)}`,
       };
     } else if (current) {
       // Continuation line — skip leading blanks before first content
@@ -158,6 +186,9 @@ function parseChangelog(text, sourceUrl) {
 
   // Convert to the profileData.posts format used by the rest of the app
   return entries.map((e) => ({
+    id: e.id,
+    shortcode: e.id,
+    title: e.title,
     caption: e.bodyLines.length > 0
       ? `${e.title}\n${e.bodyLines.join('\n')}`
       : e.title,

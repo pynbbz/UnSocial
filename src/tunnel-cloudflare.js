@@ -1,6 +1,7 @@
-const { spawn, execSync } = require('child_process');
+const { spawn, execFileSync } = require('child_process');
 const path = require('path');
 const fs = require('fs');
+const os = require('os');
 const { app } = require('electron');
 
 /**
@@ -22,9 +23,21 @@ let tunnelStatus = 'stopped'; // 'stopped' | 'starting' | 'running' | 'error'
 let tunnelLog = [];
 let statusCallback = null;
 const MAX_LOG_LINES = 200;
+const MAX_CMD_OUTPUT = 64 * 1024;
 
 // Cache resolved path
 let _resolvedCloudflaredPath = null;
+
+function getDefaultCloudflaredDir() {
+  return path.join(os.homedir(), '.cloudflared');
+}
+
+function sanitizeCliArg(value) {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.replace(/[\r\n\0]/g, '').trim();
+  if (!trimmed || trimmed.startsWith('-')) return '';
+  return trimmed;
+}
 
 /**
  * Find the cloudflared executable. Electron GUI apps on Windows often don't
@@ -34,13 +47,14 @@ function getCloudflaredPath() {
   if (_resolvedCloudflaredPath) return _resolvedCloudflaredPath;
 
   if (process.platform === 'win32') {
+    const home = os.homedir();
     const candidates = [
       path.join('C:', 'Program Files (x86)', 'cloudflared', 'cloudflared.exe'),
       path.join('C:', 'Program Files', 'cloudflared', 'cloudflared.exe'),
-      path.join(process.env.USERPROFILE || '', 'cloudflared', 'cloudflared.exe'),
-      path.join(process.env.USERPROFILE || '', '.cloudflared', 'cloudflared.exe'),
+      path.join(home, 'cloudflared', 'cloudflared.exe'),
+      path.join(home, '.cloudflared', 'cloudflared.exe'),
       path.join(process.env.LOCALAPPDATA || '', 'cloudflared', 'cloudflared.exe'),
-      path.join(process.env.USERPROFILE || '', 'scoop', 'shims', 'cloudflared.exe'),
+      path.join(home, 'scoop', 'shims', 'cloudflared.exe'),
       path.join('C:', 'ProgramData', 'chocolatey', 'bin', 'cloudflared.exe'),
     ];
     for (const p of candidates) {
@@ -89,33 +103,33 @@ function writeTunnelConfig(store) {
     fs.mkdirSync(configDir, { recursive: true });
   }
 
-  const domain = store.get('tunnelDomain');
-  const tunnelName = store.get('tunnelName');
-  const port = store.get('serverPort');
+  const domain = sanitizeCliArg(store.get('tunnelDomain') || '');
+  const tunnelName = sanitizeCliArg(store.get('tunnelName') || 'unsocial-tunnel') || 'unsocial-tunnel';
+  const rawPort = Number(store.get('serverPort'));
+  const port = Number.isInteger(rawPort) && rawPort > 0 && rawPort <= 65535 ? rawPort : 3845;
 
-  const defaultCloudflaredDir = path.join(
-    process.env.USERPROFILE || process.env.HOME || '',
-    '.cloudflared'
-  );
+  const defaultCloudflaredDir = getDefaultCloudflaredDir();
 
   let credentialsFile = '';
-  if (fs.existsSync(defaultCloudflaredDir)) {
-    const files = fs.readdirSync(defaultCloudflaredDir);
-    const credFile = files.find(
-      (f) => f.endsWith('.json') && f !== 'cert.pem'
-    );
-    if (credFile) {
-      credentialsFile = path.join(defaultCloudflaredDir, credFile);
+  try {
+    if (fs.existsSync(defaultCloudflaredDir)) {
+      const files = fs.readdirSync(defaultCloudflaredDir);
+      const credFile = files.find((f) => f.endsWith('.json'));
+      if (credFile) {
+        credentialsFile = path.join(defaultCloudflaredDir, credFile);
+      }
     }
-  }
+  } catch (_) {}
 
   const config = [
-    `tunnel: ${tunnelName}`,
-    credentialsFile ? `credentials-file: ${credentialsFile}` : `# credentials-file: <auto-detected>`,
-    `protocol: http2`,
+    `tunnel: ${JSON.stringify(tunnelName)}`,
+    credentialsFile
+      ? `credentials-file: ${JSON.stringify(credentialsFile)}`
+      : '# credentials-file: <auto-detected>',
+    'protocol: http2',
     '',
     'ingress:',
-    `  - hostname: ${domain}`,
+    `  - hostname: ${JSON.stringify(domain)}`,
     `    service: http://localhost:${port}`,
     '  - service: http_status:404',
     '',
@@ -126,70 +140,94 @@ function writeTunnelConfig(store) {
 }
 
 /**
+ * Run a short-lived cloudflared CLI command with a timeout and bounded output.
+ */
+function runCloudflaredCommand(args, { timeoutMs = 60000 } = {}) {
+  return new Promise((resolve) => {
+    let done = false;
+    let output = '';
+    let proc = null;
+    let timer = null;
+
+    const finish = (result, shouldKill = false) => {
+      if (done) return;
+      done = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (shouldKill && proc && !proc.killed) {
+        try { proc.kill(); } catch (_) {}
+      }
+      resolve(result);
+    };
+
+    try {
+      proc = spawn(getCloudflaredPath(), args);
+      const appendChunk = (d) => {
+        if (output.length < MAX_CMD_OUTPUT) {
+          output += d.toString().slice(0, MAX_CMD_OUTPUT - output.length);
+        }
+      };
+      proc.stdout.on('data', appendChunk);
+      proc.stderr.on('data', appendChunk);
+      proc.on('close', (code) => {
+        finish({ success: code === 0, output: output.trim() }, false);
+      });
+      proc.on('error', (err) => {
+        finish({ success: false, output: err.message }, false);
+      });
+      timer = setTimeout(() => {
+        finish({ success: false, output: output.trim() || 'Command timed out' }, true);
+      }, timeoutMs);
+    } catch (err) {
+      finish({ success: false, output: err.message }, false);
+    }
+  });
+}
+
+/**
  * Check if cloudflared is installed and accessible.
  */
 async function checkInstalled() {
   _resolvedCloudflaredPath = null;
-  const exe = getCloudflaredPath();
-  return new Promise((resolve) => {
-    try {
-      const proc = spawn(exe, ['version']);
-      let output = '';
-      proc.stdout.on('data', (d) => (output += d.toString()));
-      proc.stderr.on('data', (d) => (output += d.toString()));
-      proc.on('close', (code) => {
-        resolve({
-          installed: code === 0,
-          version: output.trim().split('\n')[0] || '',
-        });
-      });
-      proc.on('error', () => resolve({ installed: false, version: '' }));
-    } catch {
-      resolve({ installed: false, version: '' });
-    }
-  });
+  const r = await runCloudflaredCommand(['version'], { timeoutMs: 10000 });
+  return {
+    installed: r.success,
+    version: (r.output.split('\n')[0] || '').trim(),
+  };
 }
 
 /**
  * Check if cloudflared has been authenticated (cert.pem exists).
  */
 function checkAuthenticated() {
-  const defaultDir = path.join(
-    process.env.USERPROFILE || process.env.HOME || '',
-    '.cloudflared'
-  );
-  const certPath = path.join(defaultDir, 'cert.pem');
+  const certPath = path.join(getDefaultCloudflaredDir(), 'cert.pem');
   return fs.existsSync(certPath);
 }
 
 /**
  * Check if the tunnel has been created by looking for a local credentials file.
  */
-async function checkSetup(store) {
-  const defaultDir = path.join(
-    process.env.USERPROFILE || process.env.HOME || '',
-    '.cloudflared'
-  );
+async function checkSetup() {
+  const defaultDir = getDefaultCloudflaredDir();
 
   let credentialsFound = false;
   let tunnelId = '';
   try {
-    if (fs.existsSync(defaultDir)) {
-      const files = fs.readdirSync(defaultDir);
-      const credFile = files.find(
-        (f) => f.endsWith('.json') && f !== 'cert.pem'
-      );
-      if (credFile) {
-        credentialsFound = true;
-        tunnelId = credFile.replace('.json', '');
-      }
+    const files = await fs.promises.readdir(defaultDir);
+    const credFile = files.find((f) => f.endsWith('.json'));
+    if (credFile) {
+      credentialsFound = true;
+      tunnelId = credFile.replace(/\.json$/, '');
     }
   } catch (_) {}
 
   if (credentialsFound && tunnelId) {
     try {
       const credPath = path.join(defaultDir, `${tunnelId}.json`);
-      const credContent = JSON.parse(fs.readFileSync(credPath, 'utf-8'));
+      const raw = await fs.promises.readFile(credPath, 'utf-8');
+      const credContent = JSON.parse(raw);
       if (credContent.AccountTag && credContent.TunnelID) {
         return { exists: true, tunnelId: credContent.TunnelID };
       }
@@ -202,41 +240,25 @@ async function checkSetup(store) {
 }
 
 /**
- * Run a one-time setup command (tunnel login, create, route dns).
- */
-function runSetupCommand(args) {
-  return new Promise((resolve) => {
-    try {
-      const proc = spawn(getCloudflaredPath(), args);
-      let output = '';
-      proc.stdout.on('data', (d) => (output += d.toString()));
-      proc.stderr.on('data', (d) => (output += d.toString()));
-      proc.on('close', (code) => {
-        resolve({ success: code === 0, output: output.trim() });
-      });
-      proc.on('error', (err) => {
-        resolve({ success: false, output: err.message });
-      });
-    } catch (err) {
-      resolve({ success: false, output: err.message });
-    }
-  });
-}
-
-/**
  * Translate a wizard-level setup step into the cloudflared CLI args.
  */
 function runWizardStep(step, store) {
-  const tunnelName = store.get('tunnelName');
-  const domain = store.get('tunnelDomain');
+  const tunnelName = sanitizeCliArg(store.get('tunnelName') || '');
+  const domain = sanitizeCliArg(store.get('tunnelDomain') || '');
 
   switch (step) {
     case 'login':
-      return runSetupCommand(['tunnel', 'login']);
+      return runCloudflaredCommand(['tunnel', 'login'], { timeoutMs: 5 * 60 * 1000 });
     case 'create':
-      return runSetupCommand(['tunnel', 'create', tunnelName]);
+      if (!tunnelName) {
+        return Promise.resolve({ success: false, output: 'Tunnel name is required' });
+      }
+      return runCloudflaredCommand(['tunnel', 'create', tunnelName], { timeoutMs: 60000 });
     case 'dns':
-      return runSetupCommand(['tunnel', 'route', 'dns', tunnelName, domain]);
+      if (!tunnelName || !domain) {
+        return Promise.resolve({ success: false, output: 'Tunnel name and domain are required' });
+      }
+      return runCloudflaredCommand(['tunnel', 'route', 'dns', tunnelName, domain], { timeoutMs: 60000 });
     default:
       return Promise.resolve({ success: false, output: `Unknown setup step: ${step}` });
   }
@@ -245,6 +267,7 @@ function runWizardStep(step, store) {
 let desiredState = 'stopped';
 let startTimer = null;
 let reconnectTimer = null;
+let retryCount = 0;
 
 function clearTimers() {
   if (startTimer) {
@@ -255,6 +278,25 @@ function clearTimers() {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
   }
+}
+
+function getRetryDelayMs(attempt) {
+  if (attempt <= 1) return 5000;
+  if (attempt <= 2) return 10000;
+  return 30000;
+}
+
+function scheduleReconnect(store, reason) {
+  if (desiredState !== 'running' || reconnectTimer) return;
+  retryCount += 1;
+  const delayMs = getRetryDelayMs(retryCount);
+  appendLog(`[cloudflare] ${reason}. Retrying in ${Math.round(delayMs / 1000)}s...`);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    if (desiredState === 'running') {
+      startTunnel(store);
+    }
+  }, delayMs);
 }
 
 /**
@@ -268,82 +310,112 @@ function startTunnel(store) {
     return { status: tunnelStatus };
   }
 
+  const domain = sanitizeCliArg(store.get('tunnelDomain') || '');
+  if (!domain) {
+    setStatus('error', 'Tunnel domain is not configured');
+    return { status: tunnelStatus };
+  }
+
   const configPath = writeTunnelConfig(store);
 
   setStatus('starting');
   tunnelLog = [];
 
-  const tunnelName = store.get('tunnelName');
-  try {
-    const cleanup = spawn(getCloudflaredPath(), ['tunnel', 'cleanup', tunnelName]);
-    cleanup.on('close', () => {
-      appendLog('[cleanup] Stale connections cleaned');
-    });
-    cleanup.on('error', () => {});
-  } catch (_) {}
-
-  startTimer = setTimeout(() => {
-    startTimer = null;
+  const launchProcess = () => {
+    if (startTimer) {
+      clearTimeout(startTimer);
+      startTimer = null;
+    }
     if (tunnelProcess || desiredState !== 'running') return;
 
-    tunnelProcess = spawn(
+    const proc = spawn(
       getCloudflaredPath(),
       ['tunnel', '--config', configPath, 'run']
     );
+    tunnelProcess = proc;
 
-    tunnelProcess.stdout.on('data', (data) => {
-      const line = data.toString().trim();
-      appendLog(line);
-      if (line.includes('Registered tunnel connection') || line.includes('Connection registered')) {
+    let stdoutBuf = '';
+    let stderrBuf = '';
+
+    const handleLine = (line, isStderr) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      appendLog(trimmed);
+      if (trimmed.includes('Registered tunnel connection') || trimmed.includes('Connection registered')) {
+        retryCount = 0;
         setStatus('running');
       }
-    });
-
-    tunnelProcess.stderr.on('data', (data) => {
-      const line = data.toString().trim();
-      appendLog(line);
-      if (line.includes('Registered tunnel connection') || line.includes('Connection registered')) {
-        setStatus('running');
-      }
-      if (line.includes('ERR') && tunnelStatus === 'starting') {
-        if (line.includes('failed to connect') || line.includes('authentication')) {
-          setStatus('error', line);
+      if (isStderr && trimmed.includes('ERR') && tunnelStatus === 'starting') {
+        if (trimmed.includes('failed to connect') || trimmed.includes('authentication')) {
+          setStatus('error', trimmed);
         }
       }
+    };
+
+    proc.stdout.on('data', (data) => {
+      stdoutBuf += data.toString();
+      const lines = stdoutBuf.split(/\r?\n/);
+      stdoutBuf = lines.pop() || '';
+      for (const line of lines) handleLine(line, false);
     });
 
-    tunnelProcess.on('close', (code) => {
+    proc.stderr.on('data', (data) => {
+      stderrBuf += data.toString();
+      const lines = stderrBuf.split(/\r?\n/);
+      stderrBuf = lines.pop() || '';
+      for (const line of lines) handleLine(line, true);
+    });
+
+    proc.on('close', (code) => {
+      if (stdoutBuf.trim()) handleLine(stdoutBuf, false);
+      if (stderrBuf.trim()) handleLine(stderrBuf, true);
+      if (tunnelProcess !== proc) return; // stale process from a previous run
       appendLog(`[tunnel process exited with code ${code}]`);
       tunnelProcess = null;
       if (desiredState === 'running') {
         setStatus('error', `Process exited (code ${code})`);
-        appendLog('[cloudflare] Tunnel closed unexpectedly. Retrying in 5s...');
-        reconnectTimer = setTimeout(() => {
-          reconnectTimer = null;
-          if (desiredState === 'running') {
-            startTunnel(store);
-          }
-        }, 5000);
+        scheduleReconnect(store, 'Tunnel closed unexpectedly');
       } else {
         setStatus('stopped');
       }
     });
 
-    tunnelProcess.on('error', (err) => {
+    proc.on('error', (err) => {
+      if (tunnelProcess !== proc) return;
       appendLog(`[tunnel error: ${err.message}]`);
       tunnelProcess = null;
       setStatus('error', err.message);
-      if (desiredState === 'running') {
-        appendLog('[cloudflare] Tunnel error. Retrying in 5s...');
-        reconnectTimer = setTimeout(() => {
-          reconnectTimer = null;
-          if (desiredState === 'running') {
-            startTunnel(store);
-          }
-        }, 5000);
+      if (desiredState === 'running' && err.code !== 'ENOENT') {
+        scheduleReconnect(store, 'Tunnel error');
       }
     });
-  }, 2000);
+  };
+
+  // Run stale-connection cleanup and launch as soon as it finishes (capped at 2s)
+  const tunnelName = sanitizeCliArg(store.get('tunnelName') || '');
+  let launched = false;
+  const triggerLaunch = () => {
+    if (launched) return;
+    launched = true;
+    launchProcess();
+  };
+
+  startTimer = setTimeout(triggerLaunch, 2000);
+
+  if (tunnelName) {
+    try {
+      const cleanup = spawn(getCloudflaredPath(), ['tunnel', 'cleanup', tunnelName]);
+      cleanup.on('close', () => {
+        appendLog('[cleanup] Stale connections cleaned');
+        triggerLaunch();
+      });
+      cleanup.on('error', triggerLaunch);
+    } catch (_) {
+      triggerLaunch();
+    }
+  } else {
+    triggerLaunch();
+  }
 
   return { status: tunnelStatus };
 }
@@ -353,31 +425,35 @@ function startTunnel(store) {
  */
 function stopTunnel() {
   desiredState = 'stopped';
+  retryCount = 0;
   clearTimers();
   if (tunnelProcess) {
-    const pid = tunnelProcess.pid;
+    const proc = tunnelProcess;
+    tunnelProcess = null;
+    const pid = proc.pid;
     try {
       if (process.platform === 'win32' && pid) {
-        execSync(`taskkill /F /T /PID ${pid}`, { stdio: 'ignore' });
+        execFileSync('taskkill', ['/F', '/T', '/PID', String(pid)], { stdio: 'ignore' });
       } else {
-        tunnelProcess.kill('SIGTERM');
+        proc.kill('SIGTERM');
       }
     } catch (_) {}
-    tunnelProcess = null;
   }
   killOrphaned();
   setStatus('stopped');
 }
 
 /**
- * Kill any orphaned cloudflared.exe processes.
+ * Kill any orphaned cloudflared processes started by UnSocial.
  */
 function killOrphaned() {
   try {
     if (process.platform === 'win32') {
-      execSync('taskkill /F /IM cloudflared.exe', { stdio: 'ignore' });
+      execFileSync('taskkill', ['/F', '/IM', 'cloudflared.exe'], { stdio: 'ignore' });
     } else {
-      execSync('pkill -f cloudflared', { stdio: 'ignore' });
+      // Scope pkill to UnSocial's own config path so unrelated user tunnels are untouched
+      const configPath = getTunnelConfigPath();
+      execFileSync('pkill', ['-f', `cloudflared.*${configPath}`], { stdio: 'ignore' });
     }
   } catch (_) {}
 }
@@ -411,7 +487,7 @@ function appendLog(line) {
   if (!line) return;
   tunnelLog.push(`[${new Date().toLocaleTimeString()}] ${line}`);
   if (tunnelLog.length > MAX_LOG_LINES) {
-    tunnelLog = tunnelLog.slice(-MAX_LOG_LINES);
+    tunnelLog.shift();
   }
 }
 
@@ -420,11 +496,9 @@ function onStatusChange(cb) {
 }
 
 module.exports = {
-  id: 'cloudflare',
   checkInstalled,
   checkAuthenticated,
   checkSetup,
-  runSetupCommand,
   runWizardStep,
   startTunnel,
   stopTunnel,

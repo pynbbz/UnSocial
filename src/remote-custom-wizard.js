@@ -7,27 +7,42 @@ const { EXTRACT_ITEM_JS, buildProfileData, deriveFeedName } = require('./scraper
  * Remote Custom Wizard Session Manager.
  *
  * Runs interactive custom website selection in a headless Electron BrowserWindow
- * on the Mac Mini, streaming snapshots and touch coordinates to the mobile Web UI.
+ * on the host, streaming snapshots and touch coordinates to the mobile Web UI.
  */
 
 const activeSessions = new Map();
 const SESSION_TTL_MS = 15 * 60 * 1000; // 15 minutes idle timeout
+const MAX_ACTIVE_SESSIONS = 5;
+
+function destroySessionWindow(session) {
+  try {
+    if (session && session.win && !session.win.isDestroyed()) {
+      session.win.destroy();
+    }
+  } catch (_) {}
+}
 
 // Periodic cleanup of abandoned sessions
-setInterval(() => {
+const cleanupInterval = setInterval(() => {
   const now = Date.now();
   for (const [id, session] of activeSessions.entries()) {
     if (now - session.lastActive > SESSION_TTL_MS) {
       console.log(`[RemoteWizard] Cleaning up timed-out session ${id}`);
-      try {
-        if (session.win && !session.win.isDestroyed()) {
-          session.win.destroy();
-        }
-      } catch (_) {}
+      destroySessionWindow(session);
       activeSessions.delete(id);
     }
   }
 }, 60 * 1000);
+if (typeof cleanupInterval.unref === 'function') {
+  cleanupInterval.unref();
+}
+
+function closeAllRemoteWizards() {
+  for (const session of activeSessions.values()) {
+    destroySessionWindow(session);
+  }
+  activeSessions.clear();
+}
 
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
@@ -39,17 +54,10 @@ const REMOTE_INJECT_JS = `
   window.__unsocial = window.__unsocial || {};
 
   window.__unsocial.clearHighlights = function() {
-    var oldContainer = document.getElementById('__unsocial_highlights_container');
-    if (oldContainer) oldContainer.remove();
     document.querySelectorAll('[data-__unsocial-highlight]').forEach(function(el) {
       el.style.outline = '';
       el.style.outlineOffset = '';
       delete el.dataset.__unsocialHighlight;
-    });
-    document.querySelectorAll('[data-__unsocialhighlight]').forEach(function(el) {
-      el.style.outline = '';
-      el.style.outlineOffset = '';
-      delete el.dataset.__unsocialhighlight;
     });
   };
 
@@ -323,13 +331,7 @@ const REMOTE_INJECT_JS = `
       } catch(_) {}
     });
 
-    // Deduplicate by count/sample
-    var seen = new Set();
-    return candidates.filter(function(c) {
-      if (seen.has(c.selector)) return false;
-      seen.add(c.selector);
-      return true;
-    }).slice(0, 5);
+    return candidates.slice(0, 5);
   };
 })();
 `;
@@ -355,84 +357,155 @@ async function startRemoteWizard(siteUrl) {
     siteUrl = 'https://' + siteUrl;
   }
 
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(siteUrl);
+  } catch {
+    throw new Error('Invalid URL format');
+  }
+  if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+    throw new Error('Only http:// and https:// URLs are supported');
+  }
+  const hostLower = parsedUrl.hostname.toLowerCase();
+  if (
+    hostLower === 'localhost' ||
+    hostLower === '127.0.0.1' ||
+    hostLower === '0.0.0.0' ||
+    hostLower === '::1' ||
+    hostLower === '[::1]' ||
+    hostLower === '169.254.169.254'
+  ) {
+    throw new Error('Loopback and metadata addresses cannot be opened in the remote wizard');
+  }
+
+  // Enforce a cap on concurrent wizard windows by evicting the oldest idle session
+  if (activeSessions.size >= MAX_ACTIVE_SESSIONS) {
+    let oldestId = null;
+    let oldestTime = Infinity;
+    for (const [id, sess] of activeSessions.entries()) {
+      if (sess.lastActive < oldestTime) {
+        oldestTime = sess.lastActive;
+        oldestId = id;
+      }
+    }
+    if (oldestId) {
+      destroySessionWindow(activeSessions.get(oldestId));
+      activeSessions.delete(oldestId);
+    }
+  }
+
   const wizardId = crypto.randomBytes(12).toString('hex');
 
   const win = new BrowserWindow({
     width: 1280,
     height: 900,
+    useContentSize: true,
     show: false,
     webPreferences: {
-      contextIsolation: false,
+      contextIsolation: true,
       nodeIntegration: false,
       backgroundThrottling: false,
     },
   });
 
+  // Prevent untrusted websites from opening visible pop-up windows on the host
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+
   const chromeUA = getRealisticUserAgent();
-  win.webContents.session.setUserAgent(chromeUA);
   win.webContents.setUserAgent(chromeUA);
 
-  // Load URL with timeout
-  await new Promise((resolve, reject) => {
-    const timeout = setTimeout(() => {
-      reject(new Error(`Timed out loading ${siteUrl}`));
-    }, 30000);
+  try {
+    // Load URL with timeout and proper listener cleanup
+    await new Promise((resolve, reject) => {
+      let settled = false;
+      const cleanup = () => {
+        clearTimeout(timeout);
+        if (!win.isDestroyed()) {
+          win.webContents.removeListener('did-finish-load', onFinish);
+          win.webContents.removeListener('did-fail-load', onFail);
+        }
+      };
+      const done = (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (err) reject(err);
+        else resolve();
+      };
 
-    win.webContents.on('did-finish-load', () => {
-      clearTimeout(timeout);
-      resolve();
+      const timeout = setTimeout(() => {
+        done(new Error(`Timed out loading ${siteUrl}`));
+      }, 30000);
+
+      const onFinish = () => done(null);
+      const onFail = (_e, code, desc, _url, isMainFrame) => {
+        if (!isMainFrame) return;
+        if (code === -3 || code === -2 || code === -30) return;
+        done(new Error(`Failed to load page: ${desc} (${code})`));
+      };
+
+      win.webContents.on('did-finish-load', onFinish);
+      win.webContents.on('did-fail-load', onFail);
+
+      win.loadURL(siteUrl).catch((err) => {
+        if (err && (err.code === 'ERR_ABORTED' || err.errno === -3)) return;
+        done(new Error(`Failed to load page: ${err ? err.message : 'unknown error'}`));
+      });
     });
 
-    win.webContents.on('did-fail-load', (_e, code, desc, _url, isMainFrame) => {
-      if (!isMainFrame) return;
-      clearTimeout(timeout);
-      reject(new Error(`Failed to load page: ${desc} (${code})`));
-    });
+    // Wait 3.5s for dynamic content / SPAs to render
+    await sleep(3500);
+    if (win.isDestroyed()) throw new Error('Wizard window closed during load');
 
-    win.loadURL(siteUrl);
-  });
+    // Inject helper script and gather initial page metadata in a single IPC round-trip
+    const pageInfo = await win.webContents.executeJavaScript(`
+      ${REMOTE_INJECT_JS}
+      ({
+        title: document.title || '',
+        url: window.location.href || ${JSON.stringify(siteUrl)},
+        candidates: window.__unsocial.detectCandidates(),
+        scrollHeight: document.documentElement.scrollHeight || 900
+      })
+    `);
 
-  // Wait 3.5s for dynamic content / SPAs to render
-  await sleep(3500);
+    const screenshot = await captureSnapshot(win);
 
-  // Inject helper scripts
-  await win.webContents.executeJavaScript(REMOTE_INJECT_JS);
+    const session = {
+      wizardId,
+      win,
+      siteUrl,
+      pageUrl: pageInfo.url,
+      pageTitle: pageInfo.title,
+      lastActive: Date.now(),
+      currentSelector: null,
+      currentItems: [],
+      scrollCount: 0,
+      scrollSelector: null,
+    };
 
-  const pageInfo = await win.webContents.executeJavaScript(`
-    ({
-      title: document.title || '',
-      url: window.location.href || ${JSON.stringify(siteUrl)},
-      candidates: window.__unsocial.detectCandidates(),
-      scrollWidth: document.documentElement.scrollWidth || 1280,
-      scrollHeight: document.documentElement.scrollHeight || 900
-    })
-  `);
+    activeSessions.set(wizardId, session);
 
-  const screenshot = await captureSnapshot(win);
+    return {
+      wizardId,
+      pageUrl: pageInfo.url,
+      pageTitle: pageInfo.title,
+      viewport: { width: 1280, height: 900, scrollHeight: pageInfo.scrollHeight },
+      screenshot,
+      candidates: pageInfo.candidates || [],
+    };
+  } catch (err) {
+    try {
+      if (!win.isDestroyed()) win.destroy();
+    } catch (_) {}
+    throw err;
+  }
+}
 
-  const session = {
-    wizardId,
-    win,
-    siteUrl,
-    pageUrl: pageInfo.url,
-    pageTitle: pageInfo.title,
-    lastActive: Date.now(),
-    currentSelector: null,
-    currentItems: [],
-    scrollCount: 0,
-    scrollSelector: null,
-  };
-
-  activeSessions.set(wizardId, session);
-
-  return {
-    wizardId,
-    pageUrl: pageInfo.url,
-    pageTitle: pageInfo.title,
-    viewport: { width: 1280, height: 900, scrollHeight: pageInfo.scrollHeight },
-    screenshot,
-    candidates: pageInfo.candidates || [],
-  };
+async function ensureHelpersInjected(win) {
+  const hasHelpers = await win.webContents.executeJavaScript('Boolean(window.__unsocial && window.__unsocial.clearHighlights)');
+  if (!hasHelpers) {
+    await win.webContents.executeJavaScript(REMOTE_INJECT_JS);
+  }
 }
 
 /**
@@ -446,19 +519,22 @@ async function clickRemoteWizard(wizardId, { x, y, percentX, percentY, selector 
   const win = session.win;
   if (!win || win.isDestroyed()) throw new Error('Wizard window is no longer active.');
 
-  // Calculate target coordinates if percentage was sent
-  let targetX = x;
-  let targetY = y;
-  if (typeof percentX === 'number' && typeof percentY === 'number') {
-    targetX = Math.round(percentX * 1280);
-    targetY = Math.round(percentY * 900);
+  await ensureHelpersInjected(win);
+  if (win.isDestroyed()) throw new Error('Wizard window is no longer active.');
+
+  // Calculate target coordinates if finite percentages were sent
+  let targetX = Number.isFinite(x) ? Math.round(x) : null;
+  let targetY = Number.isFinite(y) ? Math.round(y) : null;
+  if (Number.isFinite(percentX) && Number.isFinite(percentY)) {
+    targetX = Math.round(Math.min(Math.max(percentX, 0), 1) * 1280);
+    targetY = Math.round(Math.min(Math.max(percentY, 0), 1) * 900);
   }
 
   const result = await win.webContents.executeJavaScript(`
     (function() {
       var sel = ${JSON.stringify(selector || null)};
-      var targetX = ${typeof targetX === 'number' ? targetX : 'null'};
-      var targetY = ${typeof targetY === 'number' ? targetY : 'null'};
+      var targetX = ${targetX !== null ? targetX : 'null'};
+      var targetY = ${targetY !== null ? targetY : 'null'};
 
       window.__unsocial.clearHighlights();
 
@@ -483,13 +559,18 @@ async function clickRemoteWizard(wizardId, { x, y, percentX, percentY, selector 
 
       if (!sel) return { error: 'No selector provided or detected' };
 
-      var matches = Array.from(document.querySelectorAll(sel));
+      var matches;
+      try {
+        matches = Array.from(document.querySelectorAll(sel));
+      } catch (e) {
+        return { error: 'Invalid CSS selector: ' + sel };
+      }
       if (matches.length === 0) return { error: 'No items match selector: ' + sel };
 
       window.__unsocial.highlightElements(matches, '#4ade80');
 
       var items = [];
-      matches.forEach(function(el, i) {
+      matches.forEach(function(el) {
         ${EXTRACT_ITEM_JS}
         items.push(item);
       });
@@ -508,6 +589,7 @@ async function clickRemoteWizard(wizardId, { x, y, percentX, percentY, selector 
 
   // Small pause for visual highlight outline to render before capturing
   await sleep(120);
+  if (win.isDestroyed()) throw new Error('Wizard window is no longer active.');
   const screenshot = await captureSnapshot(win);
 
   session.currentSelector = result.selector;
@@ -532,50 +614,58 @@ async function scrollRemoteWizard(wizardId, { scrollCount = 1 }) {
   const win = session.win;
   if (!win || win.isDestroyed()) throw new Error('Wizard window is no longer active.');
 
+  await ensureHelpersInjected(win);
+  if (win.isDestroyed()) throw new Error('Wizard window is no longer active.');
+
   const scrolls = Math.min(Math.max(parseInt(scrollCount, 10) || 1, 1), 10);
   session.scrollCount = (session.scrollCount || 0) + scrolls;
 
+  let detectedScrollSel = null;
   for (let i = 0; i < scrolls; i++) {
-    await win.webContents.executeJavaScript(`
+    if (win.isDestroyed()) throw new Error('Wizard window is no longer active.');
+    const foundSel = await win.webContents.executeJavaScript(`
       (function() {
-        var scrolled = false;
         var prevY = window.scrollY;
         window.scrollBy({ top: 750, behavior: 'instant' });
-        if (window.scrollY > prevY) scrolled = true;
-        if (!scrolled) {
-          // Find the largest scrollable container (e.g. Angular Material md-content.main-wrapper)
+        if (window.scrollY > prevY) {
+          return (window.__unsocial && window.__unsocial.detectedScrollContainer) || null;
+        }
+        window.__unsocial = window.__unsocial || {};
+        var bestEl = window.__unsocial._scrollEl;
+        if (!bestEl || !bestEl.isConnected || bestEl.scrollHeight <= bestEl.clientHeight + 50) {
           var allEls = document.querySelectorAll('md-content, main, [class*="scroll" i], [class*="wrapper" i], [class*="content" i], div');
-          var bestEl = null;
+          bestEl = null;
           var bestArea = 0;
           for (var j = 0; j < allEls.length; j++) {
             var el = allEls[j];
             if (el === document.body || el === document.documentElement) continue;
             if (el.scrollHeight > el.clientHeight + 50 && el.clientHeight > 200) {
+              var area = el.clientWidth * el.clientHeight;
+              if (area <= bestArea) continue;
               var style = window.getComputedStyle(el);
               if (style.overflowY === 'auto' || style.overflowY === 'scroll' || el.tagName === 'MD-CONTENT') {
-                var area = el.clientWidth * el.clientHeight;
-                if (area > bestArea) {
-                  bestArea = area;
-                  bestEl = el;
-                }
+                bestArea = area;
+                bestEl = el;
               }
             }
           }
-          if (bestEl) {
-            bestEl.scrollBy({ top: 750, behavior: 'instant' });
-            window.__unsocial = window.__unsocial || {};
-            window.__unsocial.detectedScrollContainer = window.__unsocial.getSimpleSelector ? window.__unsocial.getSimpleSelector(bestEl) : null;
+          window.__unsocial._scrollEl = bestEl;
+          if (bestEl && window.__unsocial.getSimpleSelector) {
+            window.__unsocial.detectedScrollContainer = window.__unsocial.getSimpleSelector(bestEl);
           }
         }
+        if (bestEl) {
+          bestEl.scrollBy({ top: 750, behavior: 'instant' });
+        }
+        return window.__unsocial.detectedScrollContainer || null;
       })();
     `);
+    if (foundSel) detectedScrollSel = foundSel;
     await sleep(1500);
   }
 
-  // Record detected scroll container if any
-  const detectedScrollSel = await win.webContents.executeJavaScript(`
-    (window.__unsocial && window.__unsocial.detectedScrollContainer) || null
-  `).catch(() => null);
+  if (win.isDestroyed()) throw new Error('Wizard window is no longer active.');
+
   if (detectedScrollSel) {
     session.scrollSelector = detectedScrollSel;
   }
@@ -586,10 +676,15 @@ async function scrollRemoteWizard(wizardId, { scrollCount = 1 }) {
     updatedData = await win.webContents.executeJavaScript(`
       (function() {
         var sel = ${JSON.stringify(session.currentSelector)};
-        var matches = Array.from(document.querySelectorAll(sel));
+        var matches;
+        try {
+          matches = Array.from(document.querySelectorAll(sel));
+        } catch (e) {
+          return { count: 0, items: [] };
+        }
         window.__unsocial.highlightElements(matches, '#4ade80');
         var items = [];
-        matches.forEach(function(el, i) {
+        matches.forEach(function(el) {
           ${EXTRACT_ITEM_JS}
           items.push(item);
         });
@@ -600,6 +695,7 @@ async function scrollRemoteWizard(wizardId, { scrollCount = 1 }) {
   }
 
   await sleep(150);
+  if (win.isDestroyed()) throw new Error('Wizard window is no longer active.');
   const screenshot = await captureSnapshot(win);
 
   return {
@@ -667,4 +763,5 @@ module.exports = {
   scrollRemoteWizard,
   confirmRemoteWizard,
   cancelRemoteWizard,
+  closeAllRemoteWizards,
 };

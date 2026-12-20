@@ -30,14 +30,14 @@ const RESERVED_TG_PATHS = new Set([
  *
  * Supported formats:
  *   - Public channel URLs:
- *       t.me/hesam_tone
- *       https://t.me/hesam_tone
- *       https://t.me/s/hesam_tone
- *       https://t.me/hesam_tone/227
- *       telegram.me/hesam_tone
- *       telegram.dog/hesam_tone
- *       https://web.telegram.org/k/#@hesam_tone
- *       https://web.telegram.org/a/#@hesam_tone
+ *       t.me/example_channel
+ *       https://t.me/example_channel
+ *       https://t.me/s/example_channel
+ *       https://t.me/example_channel/227
+ *       telegram.me/example_channel
+ *       telegram.dog/example_channel
+ *       https://web.telegram.org/k/#@example_channel
+ *       https://web.telegram.org/a/#@example_channel
  *   - Private channel URLs (by chat ID):
  *       t.me/c/1234567890
  *       https://t.me/c/1234567890/45
@@ -51,7 +51,7 @@ const RESERVED_TG_PATHS = new Set([
  *       https://t.me/joinchat/AbCdEfGh123
  *       invite/AbCdEfGh123
  *   - Explicit prefix shorthand:
- *       tg:hesam_tone / telegram:hesam_tone
+ *       tg:example_channel / telegram:example_channel
  *       tg:c/1234567890
  */
 function parseTelegramInput(rawInput) {
@@ -101,7 +101,11 @@ function parseTelegramInput(rawInput) {
     /^(?:https?:\/\/)?web\.telegram\.org\/(?:k|a|z)\/?#(.+)$/i
   );
   if (webTgMatch) {
-    const fragment = decodeURIComponent(webTgMatch[1].trim()).replace(/^\?tgaddr=/, '');
+    let rawFragment = webTgMatch[1].trim();
+    try {
+      rawFragment = decodeURIComponent(rawFragment);
+    } catch (_) {}
+    const fragment = rawFragment.replace(/^\?tgaddr=/, '');
     // #-1001234567890 or #-1234567890
     const peerNumMatch = fragment.match(/^-100(\d{5,20})$/) || fragment.match(/^-(\d{5,20})$/);
     if (peerNumMatch) {
@@ -242,24 +246,25 @@ function htmlFragmentToText(html) {
   // Strip emoji fallback images if they wrap inner emoji text, or replace with alt
   text = text.replace(/<i[^>]*class="[^"]*emoji[^"]*"[^>]*>([\s\S]*?)<\/i>/gi, '$1');
   // Preserve hyperlinked URLs if the anchor text is not already a URL or hashtag/mention
-  text = text.replace(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi, (full, attrs, inner) => {
-    const cleanInner = decodeHtmlEntities(inner.replace(/<[^>]+>/g, '')).trim();
+  text = text.replace(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi, (_full, attrs, inner) => {
+    const rawInner = inner.replace(/<[^>]+>/g, '').trim();
+    const decodedInner = decodeHtmlEntities(rawInner);
     const hrefMatch = attrs.match(/\bhref=["']([^"']+)["']/i);
-    if (!hrefMatch) return cleanInner;
+    if (!hrefMatch) return rawInner;
     const href = decodeHtmlEntities(hrefMatch[1]).trim();
     if (
       !href ||
       href.startsWith('tg://') ||
       href.startsWith('?') ||
-      cleanInner.startsWith('#') ||
-      cleanInner.startsWith('@') ||
-      cleanInner.includes('http://') ||
-      cleanInner.includes('https://') ||
-      cleanInner.includes('t.me/')
+      decodedInner.startsWith('#') ||
+      decodedInner.startsWith('@') ||
+      decodedInner.includes('http://') ||
+      decodedInner.includes('https://') ||
+      decodedInner.includes('t.me/')
     ) {
-      return cleanInner;
+      return rawInner;
     }
-    return `${cleanInner} (${href})`;
+    return `${rawInner} (${href})`;
   });
   // Strip remaining HTML tags
   text = text.replace(/<[^>]+>/g, '');
@@ -289,7 +294,19 @@ function parseCompactCount(str) {
  */
 function fetchUrlText(url, maxRedirects = 5) {
   return new Promise((resolve, reject) => {
-    const client = url.startsWith('https') ? https : http;
+    let parsed;
+    try {
+      parsed = new URL(url);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+        reject(new Error(`Unsupported protocol: ${parsed.protocol}`));
+        return;
+      }
+    } catch {
+      reject(new Error(`Invalid URL: ${url}`));
+      return;
+    }
+
+    const client = parsed.protocol === 'https:' ? https : http;
     const req = client.get(
       url,
       {
@@ -309,7 +326,13 @@ function fetchUrlText(url, maxRedirects = 5) {
           maxRedirects > 0
         ) {
           res.resume();
-          const nextUrl = new URL(res.headers.location, url).toString();
+          let nextUrl;
+          try {
+            nextUrl = new URL(res.headers.location, url).toString();
+          } catch {
+            reject(new Error(`Invalid redirect location: ${res.headers.location}`));
+            return;
+          }
           resolve(
             fetchUrlText(nextUrl, maxRedirects - 1).then((r) => ({
               ...r,
@@ -325,6 +348,7 @@ function fetchUrlText(url, maxRedirects = 5) {
         }
         const chunks = [];
         res.on('data', (chunk) => chunks.push(chunk));
+        res.on('error', reject);
         res.on('end', () => {
           resolve({
             body: Buffer.concat(chunks).toString('utf8'),
@@ -377,7 +401,7 @@ function parseTelegramPublicHtml(html, channelUsername) {
     // Extract data-post="channel/123"
     const dataPostMatch = block.match(/\bdata-post=["']([^"']+)["']/i);
     if (!dataPostMatch) continue;
-    const dataPost = dataPostMatch[1]; // e.g., "hesam_tone/227"
+    const dataPost = dataPostMatch[1]; // e.g., "example_channel/227"
     const [postChannel, postId] = dataPost.split('/');
     if (!postId) continue;
 
@@ -711,13 +735,17 @@ function parseTelegramPublicHtml(html, channelUsername) {
     });
   }
 
-  // Sort newest first
-  posts.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+  // Sort newest first (guarding NaN timestamps)
+  posts.sort((a, b) => {
+    const bMs = new Date(b.timestamp).getTime();
+    const aMs = new Date(a.timestamp).getTime();
+    return (Number.isFinite(bMs) ? bMs : 0) - (Number.isFinite(aMs) ? aMs : 0);
+  });
 
   return {
     username: channelUsername,
     fullName,
-    bio,
+    biography: bio,
     profilePicUrl,
     posts,
     scrapedAt: new Date().toISOString(),
@@ -751,20 +779,20 @@ async function scrapeTelegramPublic(channelUsername) {
 }
 
 /**
- * Scrape a private (or preview-disabled public) Telegram channel using an authenticated
- * hidden Electron BrowserWindow running Telegram Web K (`https://web.telegram.org/k/`).
+ * Run an async script inside a hidden Telegram Web K BrowserWindow with an
+ * end-to-end timeout covering both page load and JS execution.
  */
-async function scrapeTelegramWeb(targetInfo) {
+async function runInTelegramWebWindow(scriptSource, { width = 1280, height = 900, loadTimeoutMs = 35000, execTimeoutMs = 60000, errorLabel = 'Telegram Web' } = {}) {
   let BrowserWindow;
   try {
     ({ BrowserWindow } = require('electron'));
   } catch {
-    throw new Error('Electron runtime is required to scrape private Telegram channels.');
+    throw new Error(`Electron runtime is required for ${errorLabel}.`);
   }
 
   const hidden = new BrowserWindow({
-    width: 1280,
-    height: 900,
+    width,
+    height,
     show: false,
     webPreferences: {
       contextIsolation: false,
@@ -773,33 +801,53 @@ async function scrapeTelegramWeb(targetInfo) {
     },
   });
 
-  const chromeUA = getRealisticUserAgent();
-  hidden.webContents.session.setUserAgent(chromeUA);
-  hidden.webContents.setUserAgent(chromeUA);
+  hidden.webContents.setUserAgent(getRealisticUserAgent());
 
   try {
     await new Promise((resolve, reject) => {
+      let settled = false;
+      const cleanup = () => {
+        clearTimeout(timeout);
+        if (!hidden.isDestroyed()) {
+          hidden.webContents.removeListener('did-finish-load', onFinish);
+          hidden.webContents.removeListener('did-fail-load', onFail);
+        }
+      };
+      const done = (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (err) reject(err);
+        else resolve();
+      };
+
       const timeout = setTimeout(() => {
-        reject(new Error('Timed out loading Telegram Web for private channel scrape.'));
-      }, 35000);
+        done(new Error(`Timed out loading ${errorLabel}.`));
+      }, loadTimeoutMs);
 
-      hidden.webContents.once('did-finish-load', () => {
-        clearTimeout(timeout);
-        resolve();
-      });
-      hidden.webContents.once('did-fail-load', (_e, code, desc) => {
-        clearTimeout(timeout);
-        reject(new Error(`Failed to load Telegram Web: ${desc} (${code})`));
-      });
+      const onFinish = () => done(null);
+      const onFail = (_e, code, desc, _url, isMainFrame) => {
+        if (isMainFrame === false) return;
+        if (code === -3 || code === -2 || code === -30) return;
+        done(new Error(`Failed to load ${errorLabel}: ${desc} (${code})`));
+      };
 
-      hidden.loadURL('https://web.telegram.org/k/');
+      hidden.webContents.on('did-finish-load', onFinish);
+      hidden.webContents.on('did-fail-load', onFail);
+
+      hidden.loadURL('https://web.telegram.org/k/').catch((err) => {
+        if (err && (err.code === 'ERR_ABORTED' || err.errno === -3 || err.code === 'ERR_FAILED' || err.errno === -2 || err.code === 'ERR_BLOCKED_BY_CSP' || err.errno === -30)) return;
+        done(new Error(`Failed to load ${errorLabel}: ${err ? err.message : 'unknown error'}`));
+      });
     });
 
-    // Execute extraction inside Telegram Web K using its internal managers
-    const result = await hidden.webContents.executeJavaScript(
-      `(${ telegramWebExtractScript.toString() })(${JSON.stringify(targetInfo)})`,
-      true
-    );
+    let execTimer;
+    const result = await Promise.race([
+      hidden.webContents.executeJavaScript(scriptSource, true),
+      new Promise((_, reject) => {
+        execTimer = setTimeout(() => reject(new Error(`Timed out executing ${errorLabel} script.`)), execTimeoutMs);
+      }),
+    ]).finally(() => clearTimeout(execTimer));
 
     if (result && result.error) {
       throw new Error(result.error);
@@ -809,6 +857,17 @@ async function scrapeTelegramWeb(targetInfo) {
   } finally {
     if (!hidden.isDestroyed()) hidden.destroy();
   }
+}
+
+/**
+ * Scrape a private (or preview-disabled public) Telegram channel using an authenticated
+ * hidden Electron BrowserWindow running Telegram Web K (`https://web.telegram.org/k/`).
+ */
+async function scrapeTelegramWeb(targetInfo) {
+  return runInTelegramWebWindow(
+    `(${telegramWebExtractScript.toString()})(${JSON.stringify(targetInfo)})`,
+    { width: 1280, height: 900, loadTimeoutMs: 35000, execTimeoutMs: 60000, errorLabel: 'Telegram Web for private channel scrape' }
+  );
 }
 
 /**
@@ -1179,7 +1238,7 @@ async function telegramWebExtractScript(targetInfo) {
       chatId: String(chatId),
       isPrivate: !publicUsername,
       fullName,
-      bio,
+      biography: bio,
       profilePicUrl: 'https://telegram.org/img/apple-touch-icon.png',
       posts: orderedEntries,
       scrapedAt: new Date().toISOString(),
@@ -1194,138 +1253,92 @@ async function telegramWebExtractScript(targetInfo) {
  * Used for the Telegram channel picker UI so users can easily add private channels.
  */
 async function listTelegramChannels() {
-  let BrowserWindow;
-  try {
-    ({ BrowserWindow } = require('electron'));
-  } catch {
-    throw new Error('Electron runtime is required to list Telegram channels.');
-  }
-
-  const hidden = new BrowserWindow({
-    width: 1000,
-    height: 750,
-    show: false,
-    webPreferences: {
-      contextIsolation: false,
-      nodeIntegration: false,
-      backgroundThrottling: false,
-    },
-  });
-
-  const chromeUA = getRealisticUserAgent();
-  hidden.webContents.session.setUserAgent(chromeUA);
-  hidden.webContents.setUserAgent(chromeUA);
-
-  try {
-    await new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => {
-        reject(new Error('Timed out loading Telegram Web.'));
-      }, 30000);
-
-      hidden.webContents.once('did-finish-load', () => {
-        clearTimeout(timeout);
-        resolve();
-      });
-      hidden.webContents.once('did-fail-load', (_e, code, desc) => {
-        clearTimeout(timeout);
-        reject(new Error(`Failed to load Telegram Web: ${desc} (${code})`));
-      });
-
-      hidden.loadURL('https://web.telegram.org/k/');
-    });
-
-    const result = await hidden.webContents.executeJavaScript(
-      `(${async function () {
-        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-        const userAuthRaw = localStorage.getItem('user_auth') || localStorage.getItem('account1');
-        if (!userAuthRaw) {
-          return { error: 'Not logged into Telegram. Click the Telegram badge in the top bar first.' };
+  const result = await runInTelegramWebWindow(
+    `(${async function () {
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const userAuthRaw = localStorage.getItem('user_auth') || localStorage.getItem('account1');
+      if (!userAuthRaw) {
+        return { error: 'Not logged into Telegram. Click the Telegram badge in the top bar first.' };
+      }
+      let managers = null;
+      for (let i = 0; i < 60; i++) {
+        if (
+          window.rootScope &&
+          window.rootScope.managers &&
+          window.rootScope.managers.dialogsStorage &&
+          window.rootScope.managers.appChatsManager
+        ) {
+          managers = window.rootScope.managers;
+          break;
         }
-        let managers = null;
-        for (let i = 0; i < 60; i++) {
-          if (
-            window.rootScope &&
-            window.rootScope.managers &&
-            window.rootScope.managers.dialogsStorage &&
-            window.rootScope.managers.appChatsManager
-          ) {
-            managers = window.rootScope.managers;
-            break;
-          }
-          await sleep(250);
-        }
-        if (!managers) {
-          return { error: 'Telegram Web managers did not initialize in time.' };
-        }
+        await sleep(250);
+      }
+      if (!managers) {
+        return { error: 'Telegram Web managers did not initialize in time.' };
+      }
 
-        const channels = [];
-        const seenIds = new Set();
-        let offsetIndex = 0;
+      const channels = [];
+      const seenIds = new Set();
+      let offsetIndex = 0;
 
-        for (let page = 0; page < 3; page++) {
-          let res;
+      for (let page = 0; page < 3; page++) {
+        let res;
+        try {
+          res = await managers.dialogsStorage.getDialogs({ limit: 100, offsetIndex });
+        } catch {
+          break;
+        }
+        const dialogs = (res && res.dialogs) || [];
+        if (dialogs.length === 0) break;
+
+        for (const d of dialogs) {
+          const peerId = Number(d.peerId || 0);
+          if (peerId >= 0) continue; // Only negative peerIds are chats/channels
+          const chatId = Math.abs(peerId);
+          if (seenIds.has(chatId)) continue;
+          seenIds.add(chatId);
+
           try {
-            res = await managers.dialogsStorage.getDialogs({ limit: 100, offsetIndex });
-          } catch {
-            break;
-          }
-          const dialogs = (res && res.dialogs) || [];
-          if (dialogs.length === 0) break;
-
-          for (const d of dialogs) {
-            const peerId = Number(d.peerId || 0);
-            if (peerId >= 0) continue; // Only negative peerIds are chats/channels
-            const chatId = Math.abs(peerId);
-            if (seenIds.has(chatId)) continue;
-            seenIds.add(chatId);
-
-            try {
-              const chat = await managers.appChatsManager.getChat(chatId);
-              if (!chat) continue;
-              // Include broadcast channels and supergroups/megagroups
-              if (chat._ === 'channel' || chat._ === 'chat') {
-                const publicUsername =
-                  chat.username ||
-                  (Array.isArray(chat.usernames) &&
-                    chat.usernames[0] &&
-                    chat.usernames[0].username) ||
-                  null;
-                const isPrivate = !publicUsername;
-                const isBroadcast = Boolean(chat.pFlags && chat.pFlags.broadcast);
-                channels.push({
-                  chatId: String(chatId),
-                  title: chat.title || publicUsername || `Channel ${chatId}`,
-                  username: publicUsername ? publicUsername : `c/${chatId}`,
-                  url: publicUsername
-                    ? `https://t.me/${publicUsername}`
-                    : `https://t.me/c/${chatId}`,
-                  isPrivate,
-                  isBroadcast,
-                });
-              }
-            } catch {
-              // Ignore individual chat lookup error
+            const chat = await managers.appChatsManager.getChat(chatId);
+            if (!chat) continue;
+            // Include broadcast channels and supergroups/megagroups
+            if (chat._ === 'channel' || chat._ === 'chat') {
+              const publicUsername =
+                chat.username ||
+                (Array.isArray(chat.usernames) &&
+                  chat.usernames[0] &&
+                  chat.usernames[0].username) ||
+                null;
+              const isPrivate = !publicUsername;
+              const isBroadcast = Boolean(chat.pFlags && chat.pFlags.broadcast);
+              channels.push({
+                chatId: String(chatId),
+                title: chat.title || publicUsername || `Channel ${chatId}`,
+                username: publicUsername ? publicUsername : `c/${chatId}`,
+                url: publicUsername
+                  ? `https://t.me/${publicUsername}`
+                  : `https://t.me/c/${chatId}`,
+                isPrivate,
+                isBroadcast,
+              });
             }
+          } catch {
+            // Ignore individual chat lookup error
           }
-
-          if (res.isEnd || dialogs.length < 100) break;
-          const lastDialog = dialogs[dialogs.length - 1];
-          offsetIndex = lastDialog && lastDialog.index ? lastDialog.index : 0;
-          if (!offsetIndex) break;
         }
 
-        return { channels };
-      }.toString()})()`,
-      true
-    );
+        if (res.isEnd || dialogs.length < 100) break;
+        const lastDialog = dialogs[dialogs.length - 1];
+        offsetIndex = lastDialog && lastDialog.index ? lastDialog.index : 0;
+        if (!offsetIndex) break;
+      }
 
-    if (result && result.error) {
-      throw new Error(result.error);
-    }
-    return (result && result.channels) || [];
-  } finally {
-    if (!hidden.isDestroyed()) hidden.destroy();
-  }
+      return { channels };
+    }.toString()})()`,
+    { width: 1000, height: 750, loadTimeoutMs: 30000, execTimeoutMs: 60000, errorLabel: 'Telegram Web' }
+  );
+
+  return (result && result.channels) || [];
 }
 
 /**
@@ -1389,8 +1402,6 @@ async function scrapeTelegramChannel(inputOrUsername, options = {}) {
 
 module.exports = {
   parseTelegramInput,
-  scrapeTelegramPublic,
-  scrapeTelegramWeb,
   scrapeTelegramChannel,
   listTelegramChannels,
 };

@@ -428,6 +428,15 @@ function sanitizeSlug(str) {
 
 // ── Fetch .ics Content (Remote HTTP/HTTPS or Local File) ──────────────────
 
+function redactCalendarUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    return `${u.origin}${u.pathname.length > 40 ? u.pathname.slice(0, 24) + '/…' : u.pathname}`;
+  } catch {
+    return '(calendar URL)';
+  }
+}
+
 async function fetchCalendarIcs(fullUrl) {
   // Check if local file path
   if (!/^https?:\/\//i.test(fullUrl)) {
@@ -443,10 +452,11 @@ async function fetchCalendarIcs(fullUrl) {
         filePath = filePath.replace(/^file:\/\/\/?/i, '');
       }
     }
-    if (!fs.existsSync(filePath)) {
-      throw new Error(`Calendar .ics file not found at: ${filePath}`);
+    try {
+      return await fs.promises.readFile(filePath, 'utf-8');
+    } catch (_) {
+      throw new Error(`Calendar .ics file not found or unreadable: ${path.basename(filePath)}`);
     }
-    return fs.readFileSync(filePath, 'utf-8');
   }
 
   let text;
@@ -473,7 +483,7 @@ async function fetchCalendarIcs(fullUrl) {
     if (/outlook\.(?:live|office365|office)\.com/i.test(fullUrl)) {
       throw new Error(
         'Could not fetch a valid iCalendar (.ics) feed from Outlook. ' +
-        'In Outlook Settings → Calendar → Shared calendars → Publish a calendar, copy the ICS link.'
+        'In Outlook Settings -> Calendar -> Shared calendars -> Publish a calendar, copy the ICS link.'
       );
     }
     throw new Error('The URL did not return a valid iCalendar (.ics) file (missing BEGIN:VCALENDAR).');
@@ -484,7 +494,9 @@ async function fetchCalendarIcs(fullUrl) {
 
 function fetchTextHttp(url) {
   return new Promise((resolve, reject) => {
+    const safeUrl = redactCalendarUrl(url);
     let settled = false;
+    let request = null;
     const done = (fn, val) => {
       if (settled) return;
       settled = true;
@@ -493,11 +505,12 @@ function fetchTextHttp(url) {
     };
 
     const timer = setTimeout(() => {
-      done(reject, new Error(`Timeout fetching calendar ${url}`));
+      try { if (request) request.abort(); } catch (_) {}
+      done(reject, new Error(`Timeout fetching calendar ${safeUrl}`));
     }, 20000);
 
     try {
-      const request = net.request({
+      request = net.request({
         method: 'GET',
         url,
       });
@@ -508,11 +521,12 @@ function fetchTextHttp(url) {
 
       request.on('response', (response) => {
         if (response.statusCode >= 400) {
-          done(reject, new Error(`HTTP ${response.statusCode} fetching calendar from ${url}`));
+          try { request.abort(); } catch (_) {}
+          done(reject, new Error(`HTTP ${response.statusCode} fetching calendar from ${safeUrl}`));
           return;
         }
         response.on('data', (chunk) => {
-          chunks.push(Buffer.from(chunk));
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
         });
         response.on('end', () => {
           const body = Buffer.concat(chunks).toString('utf-8');
@@ -522,7 +536,7 @@ function fetchTextHttp(url) {
       });
 
       request.on('error', (err) => {
-        done(reject, new Error(`Network error fetching calendar ${url}: ${err.message}`));
+        done(reject, new Error(`Network error fetching calendar ${safeUrl}: ${err.message}`));
       });
 
       request.end();
@@ -615,7 +629,12 @@ function decodeQuotedPrintable(str) {
         bytes.push(parseInt(cleaned.slice(i + 1, i + 3), 16));
         i += 2;
       } else {
-        bytes.push(cleaned.charCodeAt(i));
+        const code = cleaned.charCodeAt(i);
+        if (code < 0x80) {
+          bytes.push(code);
+        } else {
+          for (const b of Buffer.from(cleaned[i], 'utf-8')) bytes.push(b);
+        }
       }
     }
     return Buffer.from(bytes).toString('utf-8');
@@ -627,10 +646,10 @@ function decodeQuotedPrintable(str) {
 function unescapeIcsText(val) {
   if (!val) return '';
   return String(val)
-    .replace(/\\[nN]/g, '\n')
-    .replace(/\\,/g, ',')
-    .replace(/\\;/g, ';')
-    .replace(/\\\\/g, '\\')
+    .replace(/\\([nN,;\\])/g, (_m, ch) => {
+      if (ch === 'n' || ch === 'N') return '\n';
+      return ch;
+    })
     .trim();
 }
 
@@ -645,6 +664,9 @@ function parseUtcOffsetMinutes(offsetStr) {
   return sign * (parseInt(m[2], 10) * 60 + parseInt(m[3], 10));
 }
 
+const _ianaTzResolveCache = new Map();
+const _ianaDtfCache = new Map();
+
 /**
  * Resolve a timezone identifier (IANA or Windows TZID) into a valid IANA timezone if possible.
  */
@@ -652,8 +674,10 @@ function resolveIanaTimezone(tzid) {
   if (!tzid) return null;
   const clean = tzid.replace(/^"|"$/g, '').trim();
   if (!clean) return null;
+  if (_ianaTzResolveCache.has(clean)) return _ianaTzResolveCache.get(clean);
 
   if (WINDOWS_TO_IANA_TZ[clean]) {
+    _ianaTzResolveCache.set(clean, WINDOWS_TO_IANA_TZ[clean]);
     return WINDOWS_TO_IANA_TZ[clean];
   }
 
@@ -663,9 +687,11 @@ function resolveIanaTimezone(tzid) {
     if (!cand) continue;
     try {
       Intl.DateTimeFormat(undefined, { timeZone: cand });
+      _ianaTzResolveCache.set(clean, cand);
       return cand;
     } catch (_) {}
   }
+  _ianaTzResolveCache.set(clean, null);
   return null;
 }
 
@@ -704,16 +730,20 @@ function wallClockToDate(parts, tzid, vtimezones = {}, defaultCalendarTz = null)
 }
 
 function getIanaOffsetMs(utcMs, ianaTz) {
-  const dtf = new Intl.DateTimeFormat('en-US', {
-    timeZone: ianaTz,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hourCycle: 'h23',
-  });
+  let dtf = _ianaDtfCache.get(ianaTz);
+  if (!dtf) {
+    dtf = new Intl.DateTimeFormat('en-US', {
+      timeZone: ianaTz,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23',
+    });
+    _ianaDtfCache.set(ianaTz, dtf);
+  }
   const formatted = dtf.formatToParts(new Date(utcMs));
   const map = {};
   for (const p of formatted) {
@@ -944,8 +974,52 @@ function expandRecurringEvent(ev, windowStart, windowEnd, vtimezones, defaultCal
     return totalGenerated < maxTotalCount;
   };
 
+  const resolveMonthCandidateDays = (year, month) => {
+    const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
+    const candidateDays = [];
+    if (rule.byMonthDay && rule.byMonthDay.length > 0) {
+      for (const md of rule.byMonthDay) {
+        const d = md > 0 ? md : (daysInMonth + 1 + md);
+        if (d >= 1 && d <= daysInMonth) candidateDays.push(d);
+      }
+    } else if (rule.byDay && rule.byDay.length > 0) {
+      for (const tok of rule.byDay) {
+        const m = tok.match(/^([+-]?\d+)?([A-Z]{2})$/);
+        if (!m) continue;
+        const nth = m[1] ? parseInt(m[1], 10) : 0;
+        const dow = WEEKDAY_MAP[m[2]];
+        if (dow === undefined) continue;
+        const matchingDays = [];
+        for (let d = 1; d <= daysInMonth; d++) {
+          if (new Date(Date.UTC(year, month - 1, d)).getUTCDay() === dow) {
+            matchingDays.push(d);
+          }
+        }
+        if (nth === 0) {
+          candidateDays.push(...matchingDays);
+        } else if (nth > 0 && matchingDays[nth - 1]) {
+          candidateDays.push(matchingDays[nth - 1]);
+        } else if (nth < 0 && matchingDays[matchingDays.length + nth]) {
+          candidateDays.push(matchingDays[matchingDays.length + nth]);
+        }
+      }
+    } else {
+      candidateDays.push(startParts.day);
+    }
+    return [...new Set(candidateDays)].sort((a, b) => a - b);
+  };
+
   if (rule.freq === 'DAILY') {
     let cursor = new Date(baseDateUtc.getTime());
+    // Fast-forward old unbounded DAILY rules directly to just before windowStart
+    if (!rule.count) {
+      const targetStartMs = windowStart.getTime() - durationMs - 86400000;
+      const stepMs = rule.interval * 86400000;
+      if (targetStartMs > cursor.getTime()) {
+        const skips = Math.floor((targetStartMs - cursor.getTime()) / stepMs);
+        if (skips > 0) cursor.setUTCDate(cursor.getUTCDate() + skips * rule.interval);
+      }
+    }
     let safety = 0;
     while (safety++ < 2500) {
       const keepGoing = tryPushDate(cursor.getUTCFullYear(), cursor.getUTCMonth() + 1, cursor.getUTCDate());
@@ -954,12 +1028,21 @@ function expandRecurringEvent(ev, windowStart, windowEnd, vtimezones, defaultCal
     }
   } else if (rule.freq === 'WEEKLY') {
     const targetDays = (rule.byDay && rule.byDay.length > 0)
-      ? rule.byDay.map((tok) => WEEKDAY_MAP[tok.slice(-2)]).filter((n) => n !== undefined).sort((a, b) => a - b)
+      ? [...new Set(rule.byDay.map((tok) => WEEKDAY_MAP[tok.slice(-2)]).filter((n) => n !== undefined))].sort((a, b) => a - b)
       : [baseDateUtc.getUTCDay()];
 
     // Start at the beginning of the base week (Sunday)
     const weekStart = new Date(baseDateUtc.getTime());
     weekStart.setUTCDate(weekStart.getUTCDate() - weekStart.getUTCDay());
+
+    if (!rule.count) {
+      const targetStartMs = windowStart.getTime() - durationMs - 7 * 86400000;
+      const stepMs = 7 * rule.interval * 86400000;
+      if (targetStartMs > weekStart.getTime()) {
+        const skips = Math.floor((targetStartMs - weekStart.getTime()) / stepMs);
+        if (skips > 0) weekStart.setUTCDate(weekStart.getUTCDate() + skips * 7 * rule.interval);
+      }
+    }
 
     let safety = 0;
     outerWeekly: while (safety++ < 600) {
@@ -975,42 +1058,20 @@ function expandRecurringEvent(ev, windowStart, windowEnd, vtimezones, defaultCal
   } else if (rule.freq === 'MONTHLY') {
     let year = startParts.year;
     let month = startParts.month; // 1-12
+    if (!rule.count) {
+      const winYear = windowStart.getUTCFullYear();
+      const winMonth = windowStart.getUTCMonth() + 1;
+      const monthsBehind = (winYear - year) * 12 + (winMonth - month) - 1;
+      if (monthsBehind > rule.interval) {
+        const skips = Math.floor(monthsBehind / rule.interval);
+        const totalMonths = (year * 12 + (month - 1)) + skips * rule.interval;
+        year = Math.floor(totalMonths / 12);
+        month = (totalMonths % 12) + 1;
+      }
+    }
     let safety = 0;
     outerMonthly: while (safety++ < 300) {
-      const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
-      let candidateDays = [];
-
-      if (rule.byMonthDay && rule.byMonthDay.length > 0) {
-        for (const md of rule.byMonthDay) {
-          const d = md > 0 ? md : (daysInMonth + 1 + md);
-          if (d >= 1 && d <= daysInMonth) candidateDays.push(d);
-        }
-      } else if (rule.byDay && rule.byDay.length > 0) {
-        for (const tok of rule.byDay) {
-          const m = tok.match(/^([+-]?\d+)?([A-Z]{2})$/);
-          if (!m) continue;
-          const nth = m[1] ? parseInt(m[1], 10) : 0;
-          const dow = WEEKDAY_MAP[m[2]];
-          if (dow === undefined) continue;
-          const matchingDays = [];
-          for (let d = 1; d <= daysInMonth; d++) {
-            if (new Date(Date.UTC(year, month - 1, d)).getUTCDay() === dow) {
-              matchingDays.push(d);
-            }
-          }
-          if (nth === 0) {
-            candidateDays.push(...matchingDays);
-          } else if (nth > 0 && matchingDays[nth - 1]) {
-            candidateDays.push(matchingDays[nth - 1]);
-          } else if (nth < 0 && matchingDays[matchingDays.length + nth]) {
-            candidateDays.push(matchingDays[matchingDays.length + nth]);
-          }
-        }
-      } else {
-        candidateDays = [startParts.day];
-      }
-
-      candidateDays.sort((a, b) => a - b);
+      const candidateDays = resolveMonthCandidateDays(year, month);
       for (const d of candidateDays) {
         const keepGoing = tryPushDate(year, month, d);
         if (!keepGoing) break outerMonthly;
@@ -1024,12 +1085,24 @@ function expandRecurringEvent(ev, windowStart, windowEnd, vtimezones, defaultCal
     }
   } else if (rule.freq === 'YEARLY') {
     let year = startParts.year;
-    const targetMonths = (rule.byMonth && rule.byMonth.length > 0) ? rule.byMonth : [startParts.month];
+    if (!rule.count) {
+      const winYear = windowStart.getUTCFullYear() - 1;
+      if (winYear > year) {
+        const skips = Math.floor((winYear - year) / rule.interval);
+        year += skips * rule.interval;
+      }
+    }
+    const targetMonths = (rule.byMonth && rule.byMonth.length > 0)
+      ? [...new Set(rule.byMonth)].sort((a, b) => a - b)
+      : [startParts.month];
     let safety = 0;
     outerYearly: while (safety++ < 100) {
       for (const m of targetMonths) {
-        const keepGoing = tryPushDate(year, m, startParts.day);
-        if (!keepGoing) break outerYearly;
+        const candidateDays = resolveMonthCandidateDays(year, m);
+        for (const d of candidateDays) {
+          const keepGoing = tryPushDate(year, m, d);
+          if (!keepGoing) break outerYearly;
+        }
       }
       year += rule.interval;
     }
@@ -1240,9 +1313,10 @@ function parseIcsCalendar(icsText, sourceUrl) {
   }
 
   // Convert raw VEVENTs into structured event objects
+  // Keep STATUS:CANCELLED overrides with RECURRENCE-ID so they suppress parent RRULE occurrences
   const parsedEvents = [];
   for (const raw of rawEvents) {
-    if (raw.status === 'CANCELLED') continue;
+    if (raw.status === 'CANCELLED' && !raw.recurrenceIdRaw) continue;
     if (!raw.dtstartRaw) continue;
 
     const start = parseIcsDateValue(raw.dtstartRaw.value, raw.dtstartRaw.params, vtimezones, calTimezone);
@@ -1324,7 +1398,10 @@ function parseIcsCalendar(icsText, sourceUrl) {
       for (const occ of expanded) {
         const overrideKey = `${occ.uid}::${occ.recurrenceKey}`;
         if (overrideMap.has(overrideKey)) {
-          allOccurrences.push(overrideMap.get(overrideKey));
+          const overrideEv = overrideMap.get(overrideKey);
+          if (overrideEv.status !== 'CANCELLED') {
+            allOccurrences.push(overrideEv);
+          }
           overrideMap.delete(overrideKey);
         } else {
           allOccurrences.push(occ);
@@ -1335,9 +1412,11 @@ function parseIcsCalendar(icsText, sourceUrl) {
     }
   }
 
-  // Add any remaining overrides whose parent wasn't in baseEvents
+  // Add any remaining non-cancelled overrides whose parent wasn't in baseEvents
   for (const overrideEv of overrideMap.values()) {
-    allOccurrences.push(overrideEv);
+    if (overrideEv.status !== 'CANCELLED') {
+      allOccurrences.push(overrideEv);
+    }
   }
 
   // Filter to active window [windowStart, windowEnd], unless doing so would yield 0 events
@@ -1470,9 +1549,13 @@ function formatDescriptionHtml(rawDesc) {
   // Google Calendar & Outlook sometimes embed basic HTML tags (<a href=...>, <br>, <p>, <b>, <ul>, <li>) in DESCRIPTION
   const looksLikeHtml = /<(?:a|br|p|div|ul|ol|li|b|strong|i|em|span)\b[^>]*>/i.test(trimmed);
   if (looksLikeHtml) {
-    // Strip any script/style/iframe tags for safety while keeping clean formatting
+    // Strip dangerous blocks, self-closing/unclosed dangerous tags, inline event handlers, and unsafe URI schemes
     return trimmed
-      .replace(/<(?:script|style|iframe|object|embed)[^>]*>[\s\S]*?<\/(?:script|style|iframe|object|embed)>/gi, '')
+      .replace(/<(script|style|iframe|object|embed|svg|math|form|noscript)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '')
+      .replace(/<\/?(?:script|style|iframe|object|embed|svg|math|form|input|button|meta|link|base)\b[^>]*\/?>/gi, '')
+      .replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+      .replace(/\b(href|src)\s*=\s*(["'])\s*(?:javascript|vbscript|data):[^"']*\2/gi, '$1=$2#$2')
+      .replace(/\b(href|src)\s*=\s*(?:javascript|vbscript|data):[^\s>]+/gi, '$1="#"')
       .replace(/\r?\n/g, '<br/>');
   }
 
@@ -1489,21 +1572,20 @@ function formatDescriptionHtml(rawDesc) {
  * Load existing firstSeenMap from `<feedKey>.data.json` so event discovery timestamps
  * stay stable across feed refreshes.
  */
-function loadExistingFirstSeenMap(feedDir, feedKey) {
+async function loadExistingFirstSeenMap(feedDir, feedKey) {
   const map = {};
   if (!feedDir || !feedKey) return map;
   try {
     const dataPath = path.join(feedDir, `${feedKey}.data.json`);
-    if (fs.existsSync(dataPath)) {
-      const saved = JSON.parse(fs.readFileSync(dataPath, 'utf-8'));
-      if (saved && saved.eventFirstSeenMap && typeof saved.eventFirstSeenMap === 'object') {
-        Object.assign(map, saved.eventFirstSeenMap);
-      }
-      if (saved && Array.isArray(saved.posts)) {
-        for (const p of saved.posts) {
-          if (p.id && p.timestamp && !map[p.id]) {
-            map[p.id] = p.timestamp;
-          }
+    const raw = await fs.promises.readFile(dataPath, 'utf-8');
+    const saved = JSON.parse(raw);
+    if (saved && saved.eventFirstSeenMap && typeof saved.eventFirstSeenMap === 'object') {
+      Object.assign(map, saved.eventFirstSeenMap);
+    }
+    if (saved && Array.isArray(saved.posts)) {
+      for (const p of saved.posts) {
+        if (p.id && p.timestamp && !map[p.id]) {
+          map[p.id] = p.timestamp;
         }
       }
     }
@@ -1526,8 +1608,8 @@ async function scrapeCalendar(feedOrInput, options = {}) {
   const calData = parseIcsCalendar(icsText, fullUrl);
 
   const feedKey = (parsed.feedKey || parsed.username || 'calendar').replace(/[^a-zA-Z0-9_-]/g, '-');
-  const firstSeenMap = loadExistingFirstSeenMap(options.feedDir, feedKey);
-  const nextFirstSeenMap = { ...firstSeenMap };
+  const firstSeenMap = await loadExistingFirstSeenMap(options.feedDir, feedKey);
+  const nextFirstSeenMap = {};
 
   const nowMs = Date.now();
   const thirtyDaysAgoMs = nowMs - 30 * 86400 * 1000;
@@ -1537,7 +1619,7 @@ async function scrapeCalendar(feedOrInput, options = {}) {
     const dateRangeFull = formatEventDateRangeFull(ev.start, ev.end);
 
     // Content fingerprint so if an event is rescheduled or its location/title changes,
-    // FreshRSS receives the updated item
+    // RSS readers receive the updated item
     const fingerprint = crypto
       .createHash('sha1')
       .update(`${ev.summary}|${ev.start.date.toISOString()}|${ev.end.date.toISOString()}|${ev.location}|${ev.status}`)
@@ -1573,8 +1655,8 @@ async function scrapeCalendar(feedOrInput, options = {}) {
           itemTimestamp = new Date(nowMs).toISOString();
         }
       }
-      nextFirstSeenMap[itemId] = itemTimestamp;
     }
+    nextFirstSeenMap[itemId] = itemTimestamp;
 
     const title = `📅 ${ev.summary} — ${dateLabelShort}`;
 
@@ -1667,6 +1749,5 @@ async function scrapeCalendar(feedOrInput, options = {}) {
 module.exports = {
   parseCalendarInput,
   scrapeCalendar,
-  parseIcsCalendar,
 };
 

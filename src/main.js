@@ -48,26 +48,43 @@ if (portableDir) {
 
   app.setPath('userData', newUserData);
 } else if (process.platform === 'darwin') {
-  // macOS portable mode: share the same UnSocial-userdata folder across platforms.
-  // Note: Keeping UnSocial.app itself inside OneDrive causes OneDrive FileProvider on macOS
-  // to strip symlinks inside Electron Framework.framework, breaking child renderer processes.
-  // Supporting /Applications/UnSocial.app while pointing userData at the shared OneDrive folder
-  // keeps the .app bundle safe from OneDrive symlink eviction.
-  const os = require('os');
-  const sharedOneDriveUserData = path.join(
-    os.homedir(),
-    'Library/CloudStorage/OneDrive-Personal/Documents/!Desktop/NoSocial/UnSocial-userdata'
-  );
-  const appBundlePath = app.getAppPath().replace(/\/Contents\/Resources\/app(\.asar)?$/, '');
-  const appDir = path.dirname(appBundlePath);
-  if (!appDir.startsWith('/Applications') && !appDir.endsWith('/Development/UnSocial')) {
-    const newUserData = path.join(appDir, 'UnSocial-userdata');
-    if (!fs.existsSync(newUserData)) {
-      fs.mkdirSync(newUserData, { recursive: true });
+  // Optional user-configured data directory via env var (e.g. for cloud-synced folders)
+  const envUserData = (process.env.UNSOCIAL_USER_DATA || '').trim();
+  if (envUserData) {
+    try {
+      fs.mkdirSync(envUserData, { recursive: true });
+      app.setPath('userData', envUserData);
+    } catch (err) {
+      console.error('[UserData] Failed to use UNSOCIAL_USER_DATA:', err.message);
     }
-    app.setPath('userData', newUserData);
-  } else if (fs.existsSync(sharedOneDriveUserData)) {
-    app.setPath('userData', sharedOneDriveUserData);
+  } else if (app.isPackaged) {
+    // macOS portable mode: if launched outside /Applications, store UnSocial-userdata
+    // beside the .app bundle (skipping read-only mounts such as a DMG).
+    // If launched from /Applications, allow an optional local pointer file in the default
+    // Application Support directory (`userdata-path.txt`) to redirect userData.
+    const appBundlePath = app.getAppPath().replace(/\/Contents\/Resources\/app(\.asar)?$/, '');
+    const appDir = path.dirname(appBundlePath);
+    if (!appDir.startsWith('/Applications')) {
+      const newUserData = path.join(appDir, 'UnSocial-userdata');
+      try {
+        if (!fs.existsSync(newUserData)) {
+          fs.mkdirSync(newUserData, { recursive: true });
+        }
+        app.setPath('userData', newUserData);
+      } catch (err) {
+        console.warn('[UserData] Portable directory not writable, using default userData:', err.message);
+      }
+    } else {
+      try {
+        const pointerFile = path.join(app.getPath('userData'), 'userdata-path.txt');
+        if (fs.existsSync(pointerFile)) {
+          const targetDir = fs.readFileSync(pointerFile, 'utf-8').trim();
+          if (targetDir && fs.existsSync(targetDir)) {
+            app.setPath('userData', targetDir);
+          }
+        }
+      } catch (_) {}
+    }
   }
 }
 
@@ -87,18 +104,21 @@ function copyDirSync(src, dest) {
 // ── Single Instance Lock ───────────────────────────────────────────────────
 const gotTheLock = app.requestSingleInstanceLock();
 if (!gotTheLock) {
-  app.quit();
+  app.exit(0);
 }
+app.on('second-instance', () => {
+  showMainWindow();
+});
 
 const { scrapeInstagramProfile } = require('./scraper');
 const { scrapeTwitterProfile, getTwitterProfileUrl, normalizeTwitterUsername } = require('./scraper-twitter');
 const { scrapeFacebookProfile } = require('./scraper-facebook');
 const { scrapeLinkedInProfile } = require('./scraper-linkedin');
 const { scrapeTxtFile } = require('./scraper-txt');
-const { scrapeReddit, extractSubredditOrUser } = require('./scraper-reddit');
+const { scrapeReddit } = require('./scraper-reddit');
 const { scrapeTelegramChannel, parseTelegramInput, listTelegramChannels } = require('./scraper-telegram');
 const { scrapeCalendar, parseCalendarInput } = require('./scraper-calendar');
-const { startCustomWizard, scrapeCustomSiteHeadless, getSiteCookies, clearSiteCookiesAndStorage, getDomainPartsFromUrl, detectLoginState, isStrictAuthCookieName, isPhpBBSite, isCloudflareChallenge, DETECT_LOGIN_STATE_JS } = require('./scraper-custom');
+const { startCustomWizard, scrapeCustomSiteHeadless, getSiteCookies, clearSiteCookiesAndStorage, getDomainPartsFromUrl, detectLoginState, isPhpBBSite, isCloudflareChallenge } = require('./scraper-custom');
 const { generateFeed, getFeedDir } = require('./rss-generator');
 const { normalizeFeedPublicBaseUrlInput, resolveFeedBaseUrl } = require('./feed-url-base');
 const { getRealisticUserAgent } = require('./user-agent');
@@ -116,7 +136,6 @@ const store = new Store({
   defaults: {
     feeds: [],       // Array of { url, username, alias, lastChecked }
     serverPort: 3845,
-    checkIntervalMinutes: 30,
     tunnelProvider: 'cloudflare', // 'cloudflare' | 'tailscale'
     tunnelDomain: '',
     tunnelName: 'unsocial-tunnel',
@@ -127,7 +146,6 @@ const store = new Store({
     remotePassword: '',
     remoteSessionSecret: '',
     remoteWebUrl: '',
-    remoteWebEnabled: true,
     searchEngines: [],
     searchEngineGroups: [],
     windowState: {
@@ -141,24 +159,46 @@ const store = new Store({
   }
 });
 
+const initStoreUpdates = {};
 if (!store.get('remotePassword')) {
-  store.set('remotePassword', crypto.randomBytes(6).toString('hex'));
+  initStoreUpdates.remotePassword = crypto.randomBytes(12).toString('hex');
 }
 if (!store.get('remoteUsername')) {
-  store.set('remoteUsername', 'admin');
+  initStoreUpdates.remoteUsername = 'admin';
+}
+if (Object.keys(initStoreUpdates).length > 0) {
+  store.set(initStoreUpdates);
 }
 
 let mainWindow = null;
 let loginWindow = null;
 let tray = null;
 let isQuitting = false;
-let autoRefreshInterval = null;
+
+function sendToMain(channel, ...args) {
+  try {
+    if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents) {
+      mainWindow.webContents.send(channel, ...args);
+    }
+  } catch (err) {
+    console.error(`[sendToMain:${channel}] Error:`, err.message);
+  }
+}
 
 // ── Notification / Error Log ───────────────────────────────────────────────
 
 const notificationLog = [];  // { id, timestamp, type, message, resolved }
 let notifIdCounter = 0;
-let hasActiveErrors = false; // tracks whether tray should show error icon
+
+function escapeRegExp(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function matchesFeedMention(message, username) {
+  if (!message || !username) return false;
+  const re = new RegExp(`@${escapeRegExp(username)}(?![A-Za-z0-9_.-])`);
+  return re.test(message);
+}
 
 function addNotification(type, message) {
   const entry = {
@@ -177,58 +217,77 @@ function addNotification(type, message) {
   return entry.id;
 }
 
-function resolveNotification(id) {
-  const n = notificationLog.find(n => n.id === id);
-  if (n) n.resolved = true;
-  sendNotificationsToRenderer();
-  recalcTrayIcon();
+function addNotificationIfUnique(type, message, dedupKey) {
+  const exists = notificationLog.some(
+    (n) => !n.resolved && n.type === type && n.message.includes(dedupKey)
+  );
+  if (exists) return null;
+  return addNotification(type, message);
 }
 
-function resolveNotificationsByType(type) {
-  for (const n of notificationLog) {
-    if (n.type === type && !n.resolved) n.resolved = true;
-  }
+function resolveNotification(id) {
+  const n = notificationLog.find((item) => item.id === id);
+  if (!n || n.resolved) return;
+  n.resolved = true;
   sendNotificationsToRenderer();
   recalcTrayIcon();
 }
 
 function resolveNotificationsBySubstring(substr) {
+  let changed = false;
   for (const n of notificationLog) {
-    if (!n.resolved && n.message.includes(substr)) n.resolved = true;
+    if (!n.resolved && n.message.includes(substr)) {
+      n.resolved = true;
+      changed = true;
+    }
   }
+  if (!changed) return;
+  sendNotificationsToRenderer();
+  recalcTrayIcon();
+}
+
+function resolveNotificationsForFeed(username) {
+  let changed = false;
+  for (const n of notificationLog) {
+    if (!n.resolved && matchesFeedMention(n.message, username)) {
+      n.resolved = true;
+      changed = true;
+    }
+  }
+  if (!changed) return;
   sendNotificationsToRenderer();
   recalcTrayIcon();
 }
 
 function removeNotificationsBySubstring(substr) {
+  let changed = false;
   for (let i = notificationLog.length - 1; i >= 0; i--) {
     if (notificationLog[i].message.includes(substr)) {
       notificationLog.splice(i, 1);
+      changed = true;
     }
   }
+  if (!changed) return;
   sendNotificationsToRenderer();
   recalcTrayIcon();
 }
 
 function removeStaleNotificationsForFeed(username) {
+  let changed = false;
   for (let i = notificationLog.length - 1; i >= 0; i--) {
     const n = notificationLog[i];
-    if (n.message.includes(`@${username}`) && n.message.includes('stale')) {
+    if (matchesFeedMention(n.message, username) && n.message.includes('stale')) {
       notificationLog.splice(i, 1);
+      changed = true;
     }
   }
+  if (!changed) return;
   sendNotificationsToRenderer();
   recalcTrayIcon();
 }
 
 function sendNotificationsToRenderer() {
-  try {
-    if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents) {
-      mainWindow.webContents.send('notifications-updated', notificationLog);
-    }
-  } catch (err) {
-    console.error('[sendNotificationsToRenderer] Error:', err.message);
-  }
+  sendToMain('notifications-updated', notificationLog);
 }
 
 // Last known tunnel status, mirrored from provider callbacks so the tray
@@ -238,8 +297,7 @@ let lastTunnelStatus = 'stopped';
 function recalcTrayIcon() {
   try {
     const tunnelOk = lastTunnelStatus === 'running';
-    const unresolvedErrors = notificationLog.some(n => !n.resolved && n.type === 'error');
-    hasActiveErrors = unresolvedErrors;
+    const unresolvedErrors = notificationLog.some((n) => !n.resolved && n.type === 'error');
     updateTrayIcon(tunnelOk && !unresolvedErrors);
   } catch (err) {
     console.error('[recalcTrayIcon] Error:', err.message);
@@ -254,14 +312,32 @@ let internetCheckInterval = null;
 async function checkInternetConnectivity() {
   const { net } = require('electron');
   return new Promise((resolve) => {
+    let settled = false;
+    let request = null;
+    let timer = null;
+    const done = (ok) => {
+      if (settled) return;
+      settled = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      resolve(ok);
+    };
     try {
-      const request = net.request('https://www.google.com/generate_204');
-      request.on('response', () => resolve(true));
-      request.on('error', () => resolve(false));
-      setTimeout(() => resolve(false), 8000);
+      request = net.request('https://www.google.com/generate_204');
+      request.on('response', (res) => {
+        try { res.on('data', () => {}); } catch (_) {}
+        done(true);
+      });
+      request.on('error', () => done(false));
+      timer = setTimeout(() => {
+        try { if (request) request.abort(); } catch (_) {}
+        done(false);
+      }, 8000);
       request.end();
     } catch {
-      resolve(false);
+      done(false);
     }
   });
 }
@@ -297,12 +373,14 @@ function checkStaleFeedsNotifications() {
     const now = Date.now();
     for (const feed of feeds) {
       if (isCustomFeedPaused(feed)) continue; // paused feeds already show a login warning
-      const lastChecked = feed.lastChecked ? new Date(feed.lastChecked).getTime() : 0;
+      if (!feed.lastChecked) continue; // never-checked feeds are queued for initial refresh
+      const lastChecked = new Date(feed.lastChecked).getTime();
+      if (!Number.isFinite(lastChecked)) continue;
       const age = now - lastChecked;
       if (age > getMaxStaleMs(feed)) {
         // Only add notification if there isn't already an unresolved one for this feed about staleness
-        const existing = notificationLog.find(n =>
-          !n.resolved && n.message.includes(`@${feed.username}`) && n.message.includes('stale')
+        const existing = notificationLog.find((n) =>
+          !n.resolved && matchesFeedMention(n.message, feed.username) && n.message.includes('stale')
         );
         if (!existing) {
           const hoursAgo = Math.floor(age / (60 * 60 * 1000));
@@ -326,9 +404,14 @@ function startStaleFeedMonitor() {
 // ── Smart Staggered Feed Refresher ─────────────────────────────────────────
 
 let refreshTimeout = null;
+let tunnelPollTimer = null;
 let isRefreshing = false;
 let isPostTunnelRefreshing = false;
-let isCustomLoginWindowOpen = false;
+let customLoginWindowCount = 0;
+
+function isAnyCustomLoginWindowOpen() {
+  return customLoginWindowCount > 0;
+}
 
 const SCRAPE_TIMEOUT_MS = 180_000; // 3-minute hard cap per scrape
 
@@ -342,8 +425,82 @@ function withTimeout(promise, ms, label) {
   ]).finally(() => clearTimeout(timer));
 }
 
+function sanitizeFeedKey(raw) {
+  return String(raw || '')
+    .replace(/[^a-zA-Z0-9_-]/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-+|-+$/g, '') || 'feed';
+}
+
+function computeLatestPostDate(posts, fallback = null) {
+  if (!Array.isArray(posts) || posts.length === 0) return fallback;
+  const realPosts = posts.filter((p) => p && !p.timestampEstimated && p.timestamp);
+  const candidates = realPosts.length > 0 ? realPosts : posts.filter((p) => p && p.timestamp);
+  let maxMs = -Infinity;
+  for (const p of candidates) {
+    const ms = new Date(p.timestamp).getTime();
+    if (Number.isFinite(ms) && ms > maxMs) {
+      maxMs = ms;
+    }
+  }
+  return Number.isFinite(maxMs) ? new Date(maxMs).toISOString() : fallback;
+}
+
+async function scrapeFeedByPlatform(feed, labelPrefix = 'Scrape') {
+  const platform = feed.platform || 'instagram';
+  const scrapeLabel = `${labelPrefix} @${feed.username}`;
+  let promise;
+  if (platform === 'twitter') {
+    promise = scrapeTwitterProfile(feed.username);
+  } else if (platform === 'facebook') {
+    promise = scrapeFacebookProfile(feed.username, feed.subTab, feed.fullUrl);
+  } else if (platform === 'linkedin') {
+    promise = scrapeLinkedInProfile(feed.username);
+  } else if (platform === 'txt') {
+    promise = scrapeTxtFile(feed.fullUrl || feed.url);
+  } else if (platform === 'reddit') {
+    promise = scrapeReddit(feed.fullUrl || feed.url);
+  } else if (platform === 'telegram') {
+    promise = scrapeTelegramChannel(feed, {
+      telegramLoggedIn: Boolean(store.get('telegramLoggedIn')),
+    });
+  } else if (platform === 'calendar') {
+    promise = scrapeCalendar(feed, { feedDir: getFeedDir() });
+  } else if (platform === 'custom') {
+    promise = scrapeCustomSiteHeadless(
+      feed.fullUrl || feed.url,
+      feed.selector,
+      feed.alias || feed.username,
+      feed.scrollSelector,
+      feed.scrollCount,
+      { usesLogin: Boolean(feed.usesLogin) }
+    );
+  } else {
+    promise = scrapeInstagramProfile(feed.username);
+  }
+  return withTimeout(promise, SCRAPE_TIMEOUT_MS, scrapeLabel);
+}
+
+function applyCustomSuccessFields(entry, loginState) {
+  entry.loginError = false;
+  entry.lastError = null;
+  entry.loginPaused = false;
+  entry.loginPausedAt = null;
+  entry.loginLockedOut = false;
+  if (entry.usesLogin) {
+    if (loginState === 'logged-in') {
+      entry.loggedIn = true;
+      entry.loginVerifiedAt = new Date().toISOString();
+    }
+  } else {
+    entry.loggedIn = false;
+  }
+}
+
 function getFeedLastCheckedMs(feed) {
-  return feed.lastChecked ? new Date(feed.lastChecked).getTime() : 0;
+  if (!feed.lastChecked) return 0;
+  const ms = new Date(feed.lastChecked).getTime();
+  return Number.isFinite(ms) ? ms : 0;
 }
 
 function getEffectiveLastCheckedMs(feed) {
@@ -360,13 +517,13 @@ function sortFeedsByRefreshPriority(feeds) {
   });
 }
 
-function getRandomInterval(forBoosted = false) {
-  const feeds = store.get('feeds');
+function getRandomInterval(forBoosted = false, activeFeeds = null) {
+  const feeds = activeFeeds || (store.get('feeds') || []).filter((f) => !isCustomFeedPaused(f));
   const feedCount = Math.max(feeds.length, 1);
 
-  // If any feed is boosted, the whole queue must cycle within the tighter
+  // If any active feed is boosted, the whole queue must cycle within the tighter
   // boosted threshold (2 h) since we refresh one feed at a time.
-  const hasBoosted = feeds.some(f => f.boosted);
+  const hasBoosted = feeds.some((f) => f.boosted);
   const tightestStaleMs = hasBoosted ? BOOST_MAX_STALE_MS : MAX_STALE_MS;
   const maxSafeMinutes = (tightestStaleMs / 60000) / feedCount * 0.7;
 
@@ -381,13 +538,13 @@ function getRandomInterval(forBoosted = false) {
 function scheduleNextRefresh() {
   if (refreshTimeout) clearTimeout(refreshTimeout);
 
-  let interval = getRandomInterval();
+  const activeFeeds = (store.get('feeds') || []).filter((f) => !isCustomFeedPaused(f));
+  let interval = getRandomInterval(false, activeFeeds);
 
   try {
-    const feeds = store.get('feeds');
-    if (feeds.length > 0) {
-      const nextFeed = sortFeedsByRefreshPriority(feeds)[0];
-      interval = getRandomInterval(!!nextFeed.boosted);
+    if (activeFeeds.length > 0) {
+      const nextFeed = sortFeedsByRefreshPriority(activeFeeds)[0];
+      interval = getRandomInterval(!!nextFeed.boosted, activeFeeds);
 
       if (nextFeed.needsTwitterAllRefresh) {
         interval = 15 * 1000;
@@ -414,7 +571,7 @@ function scheduleNextRefresh() {
 }
 
 async function refreshOldestFeed() {
-  if (isRefreshing || isPostTunnelRefreshing || isCustomLoginWindowOpen) {
+  if (isRefreshing || isPostTunnelRefreshing || isAnyCustomLoginWindowOpen()) {
     scheduleNextRefresh();
     return;
   }
@@ -424,10 +581,8 @@ async function refreshOldestFeed() {
   try {
     // Feeds paused because of a login problem are skipped until the user re-logs in,
     // so we don't keep hitting the site (and trigger "too many attempts" lockouts).
-    const feeds = store.get('feeds').filter(f => !isCustomFeedPaused(f));
+    const feeds = (store.get('feeds') || []).filter((f) => !isCustomFeedPaused(f));
     if (feeds.length === 0) {
-      scheduleNextRefresh();
-      isRefreshing = false;
       return;
     }
 
@@ -435,19 +590,9 @@ async function refreshOldestFeed() {
     const platform = feed.platform || 'instagram';
     console.log(`[Smart-refresh] Refreshing @${feed.username} (${platform}), last checked: ${feed.lastChecked || 'never'}`);
 
-    let profileData;
-    const scrapeLabel = `Auto-refresh @${feed.username}`;
-    if (platform === 'twitter') profileData = await withTimeout(scrapeTwitterProfile(feed.username), SCRAPE_TIMEOUT_MS, scrapeLabel);
-    else if (platform === 'facebook') profileData = await withTimeout(scrapeFacebookProfile(feed.username, feed.subTab, feed.fullUrl), SCRAPE_TIMEOUT_MS, scrapeLabel);
-    else if (platform === 'linkedin') profileData = await withTimeout(scrapeLinkedInProfile(feed.username), SCRAPE_TIMEOUT_MS, scrapeLabel);
-    else if (platform === 'txt') profileData = await withTimeout(scrapeTxtFile(feed.fullUrl || feed.url), SCRAPE_TIMEOUT_MS, scrapeLabel);
-    else if (platform === 'reddit') profileData = await withTimeout(scrapeReddit(feed.fullUrl || feed.url), SCRAPE_TIMEOUT_MS, scrapeLabel);
-    else if (platform === 'telegram') profileData = await withTimeout(scrapeTelegramChannel(feed, { telegramLoggedIn: Boolean(store.get('telegramLoggedIn')) }), SCRAPE_TIMEOUT_MS, scrapeLabel);
-    else if (platform === 'calendar') profileData = await withTimeout(scrapeCalendar(feed, { feedDir: getFeedDir() }), SCRAPE_TIMEOUT_MS, scrapeLabel);
-    else if (platform === 'custom') profileData = await withTimeout(scrapeCustomSiteHeadless(feed.fullUrl, feed.selector, feed.alias || feed.username, feed.scrollSelector, feed.scrollCount, { usesLogin: Boolean(feed.usesLogin) }), SCRAPE_TIMEOUT_MS, scrapeLabel);
-    else profileData = await withTimeout(scrapeInstagramProfile(feed.username), SCRAPE_TIMEOUT_MS, scrapeLabel);
+    const profileData = await scrapeFeedByPlatform(feed, 'Auto-refresh');
 
-    const feedKey = (feed.feedKey || feed.username).replace(/\//g, '-');
+    const feedKey = sanitizeFeedKey(feed.feedKey || feed.username);
     profileData.feedKey = feedKey;
     profileData.alias = feed.alias;
     profileData.fullUrl = feed.fullUrl || feed.url;
@@ -455,29 +600,25 @@ async function refreshOldestFeed() {
     profileData.filterKeywords = feed.filterKeywords || [];
     const feedResult = await generateFeed(feedKey, profileData, store, platform);
 
-    // Update only this entry
+    // Update only this entry in a single store write
     const currentFeeds = store.get('feeds');
-    const idx = currentFeeds.findIndex(f => f.username === feed.username && (f.platform || 'instagram') === platform);
+    const idx = currentFeeds.findIndex((f) => f.username === feed.username && (f.platform || 'instagram') === platform);
     if (idx !== -1) {
       currentFeeds[idx].lastChecked = new Date().toISOString();
       currentFeeds[idx].postCount = feedResult?.postCount ?? profileData.posts.length;
       delete currentFeeds[idx].needsTwitterAllRefresh;
-      const realPosts = profileData.posts.filter(p => !p.timestampEstimated && p.timestamp);
-      const postsWithTs = realPosts.length > 0 ? realPosts : profileData.posts.filter(p => p.timestamp);
-      currentFeeds[idx].latestPostDate = postsWithTs.length > 0
-        ? new Date(Math.max(...postsWithTs.map(p => new Date(p.timestamp).getTime()))).toISOString()
-        : currentFeeds[idx].latestPostDate || null;
+      currentFeeds[idx].latestPostDate = computeLatestPostDate(profileData.posts, currentFeeds[idx].latestPostDate || null);
+      if (platform === 'custom') {
+        applyCustomSuccessFields(currentFeeds[idx], profileData.loginState);
+      }
       store.set('feeds', currentFeeds);
     }
-    if (platform === 'custom') recordCustomFeedSuccess(feed.username, profileData.loginState);
 
     // Resolve any previous error for this feed
-    resolveNotificationsBySubstring(`@${feed.username}`);
+    resolveNotificationsForFeed(feed.username);
     removeStaleNotificationsForFeed(feed.username);
 
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('feeds-updated');
-    }
+    notifyFeedsUpdated();
     console.log(`[Smart-refresh] @${feed.username} done (${profileData.posts.length} posts)`);
   } catch (err) {
     const msg = `Failed to refresh @${feed?.username || 'unknown'}: ${err.message}`;
@@ -490,7 +631,7 @@ async function refreshOldestFeed() {
     if (feed) {
       try {
         const currentFeeds = store.get('feeds');
-        const idx = currentFeeds.findIndex(f => f.username === feed.username && (f.platform || 'instagram') === (feed.platform || 'instagram'));
+        const idx = currentFeeds.findIndex((f) => f.username === feed.username && (f.platform || 'instagram') === (feed.platform || 'instagram'));
         if (idx !== -1) {
           currentFeeds[idx].lastChecked = new Date().toISOString();
           delete currentFeeds[idx].needsTwitterAllRefresh;
@@ -597,18 +738,20 @@ app.whenReady().then(async () => {
   // Persist cookies across restarts
   const ses = session.defaultSession;
   const realisticUA = getRealisticUserAgent();
-  app.userAgentFallback = realisticUA;
   ses.setUserAgent(realisticUA);
 
   // Strip restrictive Content-Security-Policy on LinkedIn so embedded resources and subframes don't trigger ERR_BLOCKED_BY_CSP
   ses.webRequest.onHeadersReceived(
     { urls: ['*://*.linkedin.com/*', '*://*.licdn.com/*'] },
     (details, callback) => {
-      const responseHeaders = { ...details.responseHeaders };
-      delete responseHeaders['content-security-policy'];
-      delete responseHeaders['Content-Security-Policy'];
-      delete responseHeaders['content-security-policy-report-only'];
-      delete responseHeaders['Content-Security-Policy-Report-Only'];
+      const responseHeaders = {};
+      for (const [k, v] of Object.entries(details.responseHeaders || {})) {
+        const lower = k.toLowerCase();
+        if (lower === 'content-security-policy' || lower === 'content-security-policy-report-only') {
+          continue;
+        }
+        responseHeaders[k] = v;
+      }
       callback({ responseHeaders });
     }
   );
@@ -624,7 +767,6 @@ app.whenReady().then(async () => {
     refreshAll: () => refreshAllCore(),
     checkPlatforms: () => checkAllPlatforms(),
     renameFeed: (username, platform, newAlias, filterKeywords, usesLogin) => renameFeedCore(username, platform, newAlias, filterKeywords, usesLogin),
-    listTelegramChannels: () => listTelegramChannels(),
     confirmCustomLogin: (username) => confirmCustomLoginCore(username),
     getNotifications: () => notificationLog,
   });
@@ -640,9 +782,7 @@ app.whenReady().then(async () => {
       if (!data.provider || data.provider === tunnel.getProviderId(store)) {
         if (data.status) lastTunnelStatus = data.status;
       }
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('tunnel-status', data);
-      }
+      sendToMain('tunnel-status', data);
       if (data.status === 'error') {
         addNotification('error', 'Tunnel disconnected: ' + (data.message || 'unknown error'));
         if (data.message) {
@@ -654,7 +794,7 @@ app.whenReady().then(async () => {
           }
         }
       } else if (data.status === 'running') {
-        resolveNotificationsBySubstring('Tunnel');
+        resolveNotificationsBySubstring('Tunnel disconnected');
       }
       recalcTrayIcon();
     } catch (err) {
@@ -662,7 +802,7 @@ app.whenReady().then(async () => {
     }
   });
 
-  // Auto-start tunnel — run through full setup chain automatically
+  // Auto-start tunnel — run through full setup chain automatically when configured
   (async () => {
     const providerId = tunnel.getProviderId(store);
 
@@ -672,9 +812,7 @@ app.whenReady().then(async () => {
 
     const sendStatus = (msg) => {
       console.log(`[Tunnel:${providerId}] ` + msg);
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('tunnel-status', { status: 'starting', message: msg, provider: providerId });
-      }
+      sendToMain('tunnel-status', { status: 'starting', message: msg, provider: providerId });
     };
 
     try {
@@ -687,6 +825,11 @@ app.whenReady().then(async () => {
       sendStatus(`${providerId} client found (` + installed.version + ')');
 
       if (providerId === 'cloudflare') {
+        const domain = (store.get('tunnelDomain') || '').trim();
+        if (!domain) {
+          console.log('[Tunnel] Cloudflare domain not configured — skipping auto-start');
+          return;
+        }
         // Check authentication (cert.pem)
         if (!(await tunnel.checkAuthenticated(store))) {
           sendStatus('Not authenticated — opening login...');
@@ -700,7 +843,6 @@ app.whenReady().then(async () => {
 
         // Check if tunnel exists, create if needed
         const tunnelName = store.get('tunnelName');
-        const domain = store.get('tunnelDomain');
         const setup = await tunnel.checkSetup(store);
         if (!setup.exists) {
           sendStatus('Creating tunnel "' + tunnelName + '"...');
@@ -730,75 +872,77 @@ app.whenReady().then(async () => {
       sendStatus('Starting tunnel...');
       await tunnel.startTunnel(store);
 
-      // Wait for tunnel to connect, then refresh all feeds
+      // Non-overlapping poll waiting for tunnel to connect, then refresh all feeds once
       let tunnelPollAttempts = 0;
-      const tunnelPollInterval = setInterval(async () => {
-        tunnelPollAttempts++;
-        const tState = await tunnel.getTunnelState(store);
+      const pollTunnelConnected = async () => {
+        tunnelPollTimer = null;
+        if (isQuitting) return;
+        tunnelPollAttempts += 1;
+
+        let tState;
+        try {
+          tState = await tunnel.getTunnelState(store);
+        } catch (_) {
+          tState = { status: 'stopped' };
+        }
+        if (isQuitting) return;
+
         if (tState.status === 'running') {
-          clearInterval(tunnelPollInterval);
           console.log('[Tunnel] Connected — refreshing all feeds');
           isPostTunnelRefreshing = true;
           try {
-          const feedsSnapshot = store.get('feeds');
-          for (const feed of feedsSnapshot) {
-            // Re-check the live store: a login failure on one feed pauses every feed on that domain.
-            const liveFeed = store.get('feeds').find(f => f.username === feed.username && (f.platform || 'instagram') === (feed.platform || 'instagram'));
-            if (!liveFeed || isCustomFeedPaused(liveFeed)) continue;
-            try {
-              const plat = feed.platform || 'instagram';
-              let profileData;
-              if (plat === 'twitter') profileData = await scrapeTwitterProfile(feed.username);
-              else if (plat === 'facebook') profileData = await scrapeFacebookProfile(feed.username, feed.subTab, feed.fullUrl);
-              else if (plat === 'linkedin') profileData = await scrapeLinkedInProfile(feed.username);
-              else if (plat === 'txt') profileData = await scrapeTxtFile(feed.fullUrl || feed.url);
-              else if (plat === 'reddit') profileData = await scrapeReddit(feed.fullUrl || feed.url);
-              else if (plat === 'telegram') profileData = await scrapeTelegramChannel(feed, { telegramLoggedIn: Boolean(store.get('telegramLoggedIn')) });
-              else if (plat === 'calendar') profileData = await scrapeCalendar(feed, { feedDir: getFeedDir() });
-              else if (plat === 'custom') profileData = await scrapeCustomSiteHeadless(feed.fullUrl, feed.selector, feed.alias || feed.username, feed.scrollSelector, feed.scrollCount, { usesLogin: Boolean(feed.usesLogin) });
-              else profileData = await scrapeInstagramProfile(feed.username);
-              const fk = (feed.feedKey || feed.username).replace(/\//g, '-');
-              profileData.feedKey = fk;
-              profileData.alias = feed.alias;
-              profileData.fullUrl = feed.fullUrl || feed.url;
-              profileData.directExternalLink = Boolean(feed.directExternalLink);
-              profileData.filterKeywords = feed.filterKeywords || [];
-              const genResult = await generateFeed(fk, profileData, store, plat);
+            const feedsSnapshot = store.get('feeds') || [];
+            for (const snap of feedsSnapshot) {
+              if (isQuitting) break;
+              // Re-check the live store: a login failure on one feed pauses every feed on that domain.
+              const liveFeed = (store.get('feeds') || []).find(
+                (f) => f.username === snap.username && (f.platform || 'instagram') === (snap.platform || 'instagram')
+              );
+              if (!liveFeed || isCustomFeedPaused(liveFeed)) continue;
+              const plat = liveFeed.platform || 'instagram';
+              try {
+                const profileData = await scrapeFeedByPlatform(liveFeed, 'Post-tunnel refresh');
+                const fk = sanitizeFeedKey(liveFeed.feedKey || liveFeed.username);
+                profileData.feedKey = fk;
+                profileData.alias = liveFeed.alias;
+                profileData.fullUrl = liveFeed.fullUrl || liveFeed.url;
+                profileData.directExternalLink = Boolean(liveFeed.directExternalLink);
+                profileData.filterKeywords = liveFeed.filterKeywords || [];
+                const genResult = await generateFeed(fk, profileData, store, plat);
 
-              // Re-read store and update only this entry to avoid overwriting concurrent additions
-              const currentFeeds = store.get('feeds');
-              const idx = currentFeeds.findIndex(f => f.username === feed.username && (f.platform || 'instagram') === (plat));
-              if (idx !== -1) {
-                currentFeeds[idx].lastChecked = new Date().toISOString();
-                currentFeeds[idx].postCount = genResult?.postCount ?? profileData.posts.length;
-                delete currentFeeds[idx].needsTwitterAllRefresh;
-                const realPostsT = profileData.posts.filter(p => !p.timestampEstimated && p.timestamp);
-                const postsWithTsT = realPostsT.length > 0 ? realPostsT : profileData.posts.filter(p => p.timestamp);
-                currentFeeds[idx].latestPostDate = postsWithTsT.length > 0
-                  ? new Date(Math.max(...postsWithTsT.map(p => new Date(p.timestamp).getTime()))).toISOString()
-                  : currentFeeds[idx].latestPostDate || null;
-                store.set('feeds', currentFeeds);
+                // Re-read store and update only this entry in one write
+                const currentFeeds = store.get('feeds') || [];
+                const idx = currentFeeds.findIndex((f) => f.username === liveFeed.username && (f.platform || 'instagram') === plat);
+                if (idx !== -1) {
+                  currentFeeds[idx].lastChecked = new Date().toISOString();
+                  currentFeeds[idx].postCount = genResult?.postCount ?? profileData.posts.length;
+                  delete currentFeeds[idx].needsTwitterAllRefresh;
+                  currentFeeds[idx].latestPostDate = computeLatestPostDate(profileData.posts, currentFeeds[idx].latestPostDate || null);
+                  if (plat === 'custom') {
+                    applyCustomSuccessFields(currentFeeds[idx], profileData.loginState);
+                  }
+                  store.set('feeds', currentFeeds);
+                }
+              } catch (err) {
+                console.error('[Post-tunnel refresh] Failed @' + liveFeed.username + ':', err.message);
+                addNotification('error', 'Post-tunnel refresh failed @' + liveFeed.username + ': ' + err.message);
+                if (plat === 'custom') recordCustomFeedFailure(liveFeed.username, err);
               }
-              if (plat === 'custom') recordCustomFeedSuccess(feed.username, profileData.loginState);
-
-            } catch (err) {
-              console.error('[Post-tunnel refresh] Failed @' + feed.username + ':', err.message);
-              addNotification('error', 'Post-tunnel refresh failed @' + feed.username + ': ' + err.message);
-              if ((feed.platform || 'instagram') === 'custom') recordCustomFeedFailure(feed.username, err);
             }
-          }
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send('feeds-updated');
-          }
-          console.log('[Post-tunnel refresh] Done.');
+            notifyFeedsUpdated();
+            console.log('[Post-tunnel refresh] Done.');
           } finally {
             isPostTunnelRefreshing = false;
           }
+          return;
         }
-        if (tunnelPollAttempts > 60) { // give up after ~60s
-          clearInterval(tunnelPollInterval);
+
+        if (tunnelPollAttempts < 60 && !isQuitting) {
+          tunnelPollTimer = setTimeout(pollTunnelConnected, 1000);
         }
-      }, 1000);
+      };
+
+      tunnelPollTimer = setTimeout(pollTunnelConnected, 1000);
     } catch (err) {
       console.error('[Tunnel] Auto-start failed:', err.message);
     }
@@ -807,20 +951,26 @@ app.whenReady().then(async () => {
   // Smart staggered refresh is handled by scheduleNextRefresh() above
 });
 
+let shutdownCleanedUp = false;
+function cleanupOnShutdown() {
+  if (shutdownCleanedUp) return;
+  shutdownCleanedUp = true;
+  if (refreshTimeout) { clearTimeout(refreshTimeout); refreshTimeout = null; }
+  if (tunnelPollTimer) { clearTimeout(tunnelPollTimer); tunnelPollTimer = null; }
+  if (internetCheckInterval) { clearInterval(internetCheckInterval); internetCheckInterval = null; }
+  if (staleFeedCheckInterval) { clearInterval(staleFeedCheckInterval); staleFeedCheckInterval = null; }
+  stopFeedServer();
+  Promise.resolve(tunnel.stopTunnel(store)).catch(() => {});
+}
+
 app.on('before-quit', () => {
   isQuitting = true;
-  // Ensure any child tunnel process is fully killed before the app exits.
-  // For Tailscale (daemon-managed), this is a no-op — Funnel stays configured
-  // across sessions, which matches user expectations for that provider.
-  Promise.resolve(tunnel.stopTunnel(store)).catch(() => {});
+  cleanupOnShutdown();
 });
 
 app.on('window-all-closed', () => {
-  if (refreshTimeout) clearTimeout(refreshTimeout);
-  if (internetCheckInterval) clearInterval(internetCheckInterval);
-  if (staleFeedCheckInterval) clearInterval(staleFeedCheckInterval);
-  Promise.resolve(tunnel.stopTunnel(store)).catch(() => {});
-  stopFeedServer();
+  isQuitting = true;
+  cleanupOnShutdown();
   app.quit();
 });
 
@@ -859,9 +1009,20 @@ function createMainWindow() {
 
   if (savedWindowState.isMaximized || !savedWindowState.hasSavedState) {
     mainWindow.maximize();
+  } else {
+    mainWindow.once('ready-to-show', () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.show();
+      }
+    });
   }
 
-  const saveWindowState = () => {
+  let saveWindowStateTimer = null;
+  const saveWindowStateImmediate = () => {
+    if (saveWindowStateTimer) {
+      clearTimeout(saveWindowStateTimer);
+      saveWindowStateTimer = null;
+    }
     if (!mainWindow || mainWindow.isDestroyed()) return;
 
     const isMaximized = mainWindow.isMaximized();
@@ -877,21 +1038,26 @@ function createMainWindow() {
     });
   };
 
-  mainWindow.on('maximize', saveWindowState);
-  mainWindow.on('unmaximize', saveWindowState);
-  mainWindow.on('resize', saveWindowState);
-  mainWindow.on('move', saveWindowState);
+  const saveWindowStateDebounced = () => {
+    if (saveWindowStateTimer) clearTimeout(saveWindowStateTimer);
+    saveWindowStateTimer = setTimeout(saveWindowStateImmediate, 350);
+  };
+
+  mainWindow.on('maximize', saveWindowStateImmediate);
+  mainWindow.on('unmaximize', saveWindowStateImmediate);
+  mainWindow.on('resize', saveWindowStateDebounced);
+  mainWindow.on('move', saveWindowStateDebounced);
 
   // Minimize to tray instead of taskbar
   mainWindow.on('minimize', (e) => {
-    saveWindowState();
+    saveWindowStateImmediate();
     e.preventDefault();
     mainWindow.hide();
   });
 
   // Close button truly quits (default behavior)
-  mainWindow.on('close', (e) => {
-    saveWindowState();
+  mainWindow.on('close', () => {
+    saveWindowStateImmediate();
     if (!isQuitting) {
       isQuitting = true;
       if (tray) { tray.destroy(); tray = null; }
@@ -902,7 +1068,10 @@ function createMainWindow() {
 function showMainWindow() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
 
-  mainWindow.maximize();
+  const savedWindowState = store.get('windowState') || {};
+  if (savedWindowState.isMaximized || !savedWindowState.hasSavedState) {
+    mainWindow.maximize();
+  }
 
   mainWindow.show();
   mainWindow.focus();
@@ -910,17 +1079,30 @@ function showMainWindow() {
 
 // ── System Tray ────────────────────────────────────────────────────────────
 
-function createTray() {
-  const iconPath = path.join(__dirname, '..', 'assets', 'icon.png');
-  let trayIcon;
-  try {
-    trayIcon = nativeImage.createFromPath(iconPath).resize({ width: 16, height: 16 });
-  } catch {
-    trayIcon = nativeImage.createEmpty();
-  }
+let trayIconHealthy = null;
+let trayIconError = null;
+let lastTrayHealthy = null;
 
-  tray = new Tray(trayIcon);
+function getCachedTrayIcon(healthy) {
+  if (healthy && trayIconHealthy) return trayIconHealthy;
+  if (!healthy && trayIconError) return trayIconError;
+  const iconFile = healthy ? 'icon.png' : 'icon_error.png';
+  const iconPath = path.join(__dirname, '..', 'assets', iconFile);
+  let img;
+  try {
+    img = nativeImage.createFromPath(iconPath).resize({ width: 16, height: 16 });
+  } catch {
+    img = nativeImage.createEmpty();
+  }
+  if (healthy) trayIconHealthy = img;
+  else trayIconError = img;
+  return img;
+}
+
+function createTray() {
+  tray = new Tray(getCachedTrayIcon(false));
   tray.setToolTip('UnSocial');
+  lastTrayHealthy = null;
 
   // Start with error icon since tunnel isn't connected yet
   updateTrayIcon(false);
@@ -933,14 +1115,7 @@ function createTray() {
   tray.setContextMenu(contextMenu);
 
   tray.on('click', () => {
-    if (mainWindow.isVisible()) {
-      mainWindow.hide();
-    } else {
-      showMainWindow();
-    }
-  });
-
-  tray.on('double-click', () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
     if (mainWindow.isVisible()) {
       mainWindow.hide();
     } else {
@@ -951,12 +1126,12 @@ function createTray() {
 
 function updateTrayIcon(healthy) {
   if (!tray || tray.isDestroyed()) return;
-  const iconFile = healthy ? 'icon.png' : 'icon_error.png';
-  const iconPath = path.join(__dirname, '..', 'assets', iconFile);
+  const isHealthy = Boolean(healthy);
+  if (lastTrayHealthy === isHealthy) return;
+  lastTrayHealthy = isHealthy;
   try {
-    const img = nativeImage.createFromPath(iconPath).resize({ width: 16, height: 16 });
-    tray.setImage(img);
-    tray.setToolTip(healthy ? 'UnSocial' : 'UnSocial — issues detected');
+    tray.setImage(getCachedTrayIcon(isHealthy));
+    tray.setToolTip(isHealthy ? 'UnSocial' : 'UnSocial — issues detected');
   } catch (_) {}
 }
 
@@ -968,7 +1143,7 @@ let linkedinLoginWindow = null;
 let redditLoginWindow = null;
 
 function openLoginWindow() {
-  if (loginWindow) {
+  if (loginWindow && !loginWindow.isDestroyed()) {
     loginWindow.focus();
     return;
   }
@@ -976,7 +1151,7 @@ function openLoginWindow() {
   loginWindow = new BrowserWindow({
     width: 460,
     height: 720,
-    parent: mainWindow,
+    parent: mainWindow || undefined,
     modal: false,
     title: 'Login to Instagram',
     webPreferences: {
@@ -988,18 +1163,16 @@ function openLoginWindow() {
   });
 
   loginWindow.setMenuBarVisibility(false);
-  const chromeUA = getRealisticUserAgent();
-  loginWindow.webContents.session.setUserAgent(chromeUA);
-  loginWindow.webContents.setUserAgent(chromeUA);
-  loginWindow.loadURL('https://www.instagram.com/accounts/login/');
+  loginWindow.webContents.setUserAgent(getRealisticUserAgent());
+  loginWindow.loadURL('https://www.instagram.com/accounts/login/').catch(() => {});
 
   loginWindow.webContents.on('did-navigate', (_e, url) => {
     if (
       url === 'https://www.instagram.com/' ||
       url === 'https://www.instagram.com'
     ) {
-      mainWindow.webContents.send('login-status', { platform: 'instagram', loggedIn: true });
-      loginWindow.close();
+      sendToMain('login-status', { platform: 'instagram', loggedIn: true });
+      if (loginWindow && !loginWindow.isDestroyed()) loginWindow.close();
     }
   });
 
@@ -1012,7 +1185,7 @@ function openLoginWindow() {
 // ── Twitter / X Login Window ───────────────────────────────────────────────
 
 function openTwitterLoginWindow() {
-  if (twitterLoginWindow) {
+  if (twitterLoginWindow && !twitterLoginWindow.isDestroyed()) {
     twitterLoginWindow.focus();
     return;
   }
@@ -1020,7 +1193,7 @@ function openTwitterLoginWindow() {
   twitterLoginWindow = new BrowserWindow({
     width: 650,
     height: 780,
-    parent: mainWindow,
+    parent: mainWindow || undefined,
     modal: false,
     title: 'Login to Twitter / X',
     webPreferences: {
@@ -1032,14 +1205,22 @@ function openTwitterLoginWindow() {
   });
 
   twitterLoginWindow.setMenuBarVisibility(false);
+  twitterLoginWindow.webContents.setUserAgent(getRealisticUserAgent());
 
-  const chromeUA = getRealisticUserAgent();
-  twitterLoginWindow.webContents.session.setUserAgent(chromeUA);
-  twitterLoginWindow.webContents.setUserAgent(chromeUA);
-
-  // Allow popups for Google and Apple OAuth
-  twitterLoginWindow.webContents.setWindowOpenHandler(() => {
-    return { action: 'allow' };
+  // Allow HTTPS popups for Google and Apple OAuth only
+  twitterLoginWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (!/^https?:\/\//i.test(url || '')) return { action: 'deny' };
+    return {
+      action: 'allow',
+      overrideBrowserWindowOptions: {
+        width: 520,
+        height: 680,
+        webPreferences: {
+          contextIsolation: true,
+          nodeIntegration: false,
+        },
+      },
+    };
   });
 
   // Inject helper banner explaining that Twitter/X web requires Username (@handle), not email
@@ -1050,7 +1231,7 @@ function openTwitterLoginWindow() {
       bar.id = 'unsocial-twitter-tip';
       bar.innerHTML = '<strong>Tip:</strong> Please enter your <strong>Twitter username (@handle)</strong>, NOT your email address. X blocks email logins on desktop web browsers.';
       bar.style.cssText = 'position:fixed; top:0; left:0; right:0; z-index:9999999; background:#1d9bf0; color:#fff; padding:10px 16px; font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif; font-size:13px; line-height:1.4; text-align:center; box-shadow:0 2px 10px rgba(0,0,0,0.35); transition:background 0.3s;';
-      document.body.appendChild(bar);
+      if (document.body) document.body.appendChild(bar);
 
       // Watch for X's download_app_pivot redirect which happens if an email is entered
       setInterval(() => {
@@ -1076,24 +1257,32 @@ function openTwitterLoginWindow() {
     }
   });
 
-  twitterLoginWindow.loadURL('https://x.com/i/flow/login');
+  twitterLoginWindow.loadURL('https://x.com/i/flow/login').catch(() => {});
 
   let twitterLoginClosed = false;
+  let twitterPollInFlight = false;
   let twitterPollTimer = null;
 
   const tryCloseIfLoggedIn = async () => {
-    if (twitterLoginClosed) return;
+    if (twitterLoginClosed || twitterPollInFlight) return false;
+    twitterPollInFlight = true;
     try {
-      const cookies = await session.defaultSession.cookies.get({ domain: 'x.com' });
-      const authCookie = cookies.find(c => c.name === 'auth_token' && c.value.length > 0);
-      if (authCookie) {
+      const [xCookies, twCookies] = await Promise.all([
+        session.defaultSession.cookies.get({ domain: 'x.com', name: 'auth_token' }),
+        session.defaultSession.cookies.get({ domain: 'twitter.com', name: 'auth_token' }),
+      ]);
+      const authCookie = [...xCookies, ...twCookies].find((c) => c.value.length > 0);
+      if (authCookie && !twitterLoginClosed) {
         twitterLoginClosed = true;
         if (twitterPollTimer) { clearInterval(twitterPollTimer); twitterPollTimer = null; }
-        mainWindow.webContents.send('login-status', { platform: 'twitter', loggedIn: true });
+        sendToMain('login-status', { platform: 'twitter', loggedIn: true });
         if (twitterLoginWindow && !twitterLoginWindow.isDestroyed()) twitterLoginWindow.close();
         return true;
       }
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      twitterPollInFlight = false;
+    }
     return false;
   };
 
@@ -1109,6 +1298,7 @@ function openTwitterLoginWindow() {
   twitterLoginWindow.webContents.on('did-navigate-in-page', (_e, url) => checkUrl(url));
 
   twitterLoginWindow.on('closed', () => {
+    twitterLoginClosed = true;
     if (twitterPollTimer) { clearInterval(twitterPollTimer); twitterPollTimer = null; }
     twitterLoginWindow = null;
     checkTwitterLoginStatus();
@@ -1118,7 +1308,7 @@ function openTwitterLoginWindow() {
 // ── Facebook Login Window ──────────────────────────────────────────────────
 
 function openFacebookLoginWindow() {
-  if (facebookLoginWindow) {
+  if (facebookLoginWindow && !facebookLoginWindow.isDestroyed()) {
     facebookLoginWindow.focus();
     return;
   }
@@ -1126,7 +1316,7 @@ function openFacebookLoginWindow() {
   facebookLoginWindow = new BrowserWindow({
     width: 500,
     height: 720,
-    parent: mainWindow,
+    parent: mainWindow || undefined,
     modal: false,
     title: 'Login to Facebook',
     webPreferences: {
@@ -1138,10 +1328,8 @@ function openFacebookLoginWindow() {
   });
 
   facebookLoginWindow.setMenuBarVisibility(false);
-  const chromeUA = getRealisticUserAgent();
-  facebookLoginWindow.webContents.session.setUserAgent(chromeUA);
-  facebookLoginWindow.webContents.setUserAgent(chromeUA);
-  facebookLoginWindow.loadURL('https://www.facebook.com/login/');
+  facebookLoginWindow.webContents.setUserAgent(getRealisticUserAgent());
+  facebookLoginWindow.loadURL('https://www.facebook.com/login/').catch(() => {});
 
   facebookLoginWindow.webContents.on('did-navigate', (_e, url) => {
     if (
@@ -1150,8 +1338,8 @@ function openFacebookLoginWindow() {
       url.startsWith('https://www.facebook.com/?') ||
       url.startsWith('https://www.facebook.com/home')
     ) {
-      mainWindow.webContents.send('login-status', { platform: 'facebook', loggedIn: true });
-      facebookLoginWindow.close();
+      sendToMain('login-status', { platform: 'facebook', loggedIn: true });
+      if (facebookLoginWindow && !facebookLoginWindow.isDestroyed()) facebookLoginWindow.close();
     }
   });
 
@@ -1164,7 +1352,7 @@ function openFacebookLoginWindow() {
 // ── LinkedIn Login Window ──────────────────────────────────────────────────
 
 function openLinkedInLoginWindow() {
-  if (linkedinLoginWindow) {
+  if (linkedinLoginWindow && !linkedinLoginWindow.isDestroyed()) {
     linkedinLoginWindow.focus();
     return;
   }
@@ -1172,7 +1360,7 @@ function openLinkedInLoginWindow() {
   linkedinLoginWindow = new BrowserWindow({
     width: 500,
     height: 720,
-    parent: mainWindow,
+    parent: mainWindow || undefined,
     modal: false,
     title: 'Login to LinkedIn',
     webPreferences: {
@@ -1184,30 +1372,32 @@ function openLinkedInLoginWindow() {
   });
 
   linkedinLoginWindow.setMenuBarVisibility(false);
-  const chromeUA = getRealisticUserAgent();
-  linkedinLoginWindow.webContents.session.setUserAgent(chromeUA);
-  linkedinLoginWindow.webContents.setUserAgent(chromeUA);
-  linkedinLoginWindow.loadURL('https://www.linkedin.com/login');
+  linkedinLoginWindow.webContents.setUserAgent(getRealisticUserAgent());
+  linkedinLoginWindow.loadURL('https://www.linkedin.com/login').catch(() => {});
 
-  // LinkedIn redirects through various URLs after login.  Only close the
+  // LinkedIn redirects through various URLs after login. Only close the
   // window when we can confirm the li_at session cookie is actually set.
   let linkedinLoginClosed = false;
+  let linkedinPollInFlight = false;
   let linkedinPollTimer = null;
 
   const tryCloseIfLoggedIn = async () => {
-    if (linkedinLoginClosed) return;
+    if (linkedinLoginClosed || linkedinPollInFlight) return false;
+    linkedinPollInFlight = true;
     try {
-      // Search all cookies — li_at may be on .linkedin.com or .www.linkedin.com
-      const allCookies = await session.defaultSession.cookies.get({});
-      const authCookie = allCookies.find(c => c.name === 'li_at' && c.value.length > 0 && c.domain.includes('linkedin'));
-      if (authCookie) {
+      const liCookies = await session.defaultSession.cookies.get({ name: 'li_at' });
+      const authCookie = liCookies.find((c) => c.value.length > 0 && c.domain.includes('linkedin'));
+      if (authCookie && !linkedinLoginClosed) {
         linkedinLoginClosed = true;
         if (linkedinPollTimer) { clearInterval(linkedinPollTimer); linkedinPollTimer = null; }
-        mainWindow.webContents.send('login-status', { platform: 'linkedin', loggedIn: true });
+        sendToMain('login-status', { platform: 'linkedin', loggedIn: true });
         if (linkedinLoginWindow && !linkedinLoginWindow.isDestroyed()) linkedinLoginWindow.close();
         return true;
       }
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      linkedinPollInFlight = false;
+    }
     return false;
   };
 
@@ -1235,11 +1425,13 @@ function openLinkedInLoginWindow() {
   });
 
   linkedinLoginWindow.webContents.on('did-finish-load', () => {
+    if (!linkedinLoginWindow || linkedinLoginWindow.isDestroyed()) return;
     const url = linkedinLoginWindow.webContents.getURL();
     if (checkLinkedInUrl(url)) startPolling();
   });
 
   linkedinLoginWindow.on('closed', () => {
+    linkedinLoginClosed = true;
     if (linkedinPollTimer) { clearInterval(linkedinPollTimer); linkedinPollTimer = null; }
     linkedinLoginWindow = null;
     checkLinkedInLoginStatus();
@@ -1249,7 +1441,7 @@ function openLinkedInLoginWindow() {
 // ── Reddit Login Window ───────────────────────────────────────────────────
 
 function openRedditLoginWindow() {
-  if (redditLoginWindow) {
+  if (redditLoginWindow && !redditLoginWindow.isDestroyed()) {
     redditLoginWindow.focus();
     return;
   }
@@ -1257,7 +1449,7 @@ function openRedditLoginWindow() {
   redditLoginWindow = new BrowserWindow({
     width: 520,
     height: 720,
-    parent: mainWindow,
+    parent: mainWindow || undefined,
     modal: false,
     title: 'Login to Reddit',
     webPreferences: {
@@ -1268,18 +1460,16 @@ function openRedditLoginWindow() {
   });
 
   redditLoginWindow.setMenuBarVisibility(false);
-  const chromeUA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
-  redditLoginWindow.webContents.session.setUserAgent(chromeUA);
-  redditLoginWindow.webContents.setUserAgent(chromeUA);
+  redditLoginWindow.webContents.setUserAgent(getRealisticUserAgent());
 
-  redditLoginWindow.loadURL('https://www.reddit.com/login/');
+  redditLoginWindow.loadURL('https://www.reddit.com/login/').catch(() => {});
 
   const checkClose = async (url) => {
     try {
       const cookies = await session.defaultSession.cookies.get({ domain: 'reddit.com' });
-      const authCookie = cookies.find(c => (c.name === 'reddit_session' || c.name === 'token' || c.name === 'session') && c.value.length > 0);
+      const authCookie = cookies.find((c) => (c.name === 'reddit_session' || c.name === 'token' || c.name === 'session') && c.value.length > 0);
       if (authCookie && !url.includes('/login') && !url.includes('/register') && !url.includes('/password')) {
-        mainWindow.webContents.send('login-status', { platform: 'reddit', loggedIn: true });
+        sendToMain('login-status', { platform: 'reddit', loggedIn: true });
         if (redditLoginWindow && !redditLoginWindow.isDestroyed()) redditLoginWindow.close();
       }
     } catch (_) {}
@@ -1305,8 +1495,8 @@ function openTelegramLoginWindow() {
   telegramLoginWindow = new BrowserWindow({
     width: 520,
     height: 700,
-    parent: mainWindow,
-    modal: true,
+    parent: mainWindow || undefined,
+    modal: false,
     title: 'Log into Telegram (for Private Channels)',
     backgroundColor: '#1a1a2e',
     webPreferences: {
@@ -1317,18 +1507,20 @@ function openTelegramLoginWindow() {
   });
 
   telegramLoginWindow.setMenuBarVisibility(false);
-  const chromeUA = getRealisticUserAgent();
-  telegramLoginWindow.webContents.session.setUserAgent(chromeUA);
-  telegramLoginWindow.webContents.setUserAgent(chromeUA);
+  telegramLoginWindow.webContents.setUserAgent(getRealisticUserAgent());
 
-  telegramLoginWindow.loadURL('https://web.telegram.org/k/');
+  telegramLoginWindow.loadURL('https://web.telegram.org/k/').catch(() => {});
 
   // Poll localStorage inside Telegram Web K to detect when QR/phone login completes
+  let telegramLoginClosed = false;
+  let telegramPollInFlight = false;
   const authPollInterval = setInterval(async () => {
+    if (telegramLoginClosed || telegramPollInFlight) return;
     if (!telegramLoginWindow || telegramLoginWindow.isDestroyed()) {
       clearInterval(authPollInterval);
       return;
     }
+    telegramPollInFlight = true;
     try {
       const isAuthed = await telegramLoginWindow.webContents.executeJavaScript(`
         (function() {
@@ -1342,21 +1534,24 @@ function openTelegramLoginWindow() {
           }
         })()
       `);
-      if (isAuthed) {
+      if (isAuthed && !telegramLoginClosed) {
+        telegramLoginClosed = true;
         clearInterval(authPollInterval);
         store.set('telegramLoggedIn', true);
         resolveNotificationsBySubstring('Telegram session');
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('login-status', { platform: 'telegram', loggedIn: true });
-        }
+        sendToMain('login-status', { platform: 'telegram', loggedIn: true });
         if (telegramLoginWindow && !telegramLoginWindow.isDestroyed()) {
           telegramLoginWindow.close();
         }
       }
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      telegramPollInFlight = false;
+    }
   }, 1200);
 
   telegramLoginWindow.on('closed', () => {
+    telegramLoginClosed = true;
     clearInterval(authPollInterval);
     telegramLoginWindow = null;
     checkTelegramLoginStatus();
@@ -1372,14 +1567,11 @@ async function checkLoginStatus() {
       name: 'sessionid',
     });
     const loggedIn = cookies.length > 0 && cookies[0].value.length > 0;
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('login-status', { platform: 'instagram', loggedIn });
-    }
+    sendToMain('login-status', { platform: 'instagram', loggedIn });
     if (!loggedIn) {
-      // Only notify if there are Instagram feeds
       const feeds = store.get('feeds');
-      if (feeds.some(f => (f.platform || 'instagram') === 'instagram')) {
-        addNotification('warning', 'Instagram session expired — please log in again');
+      if (feeds.some((f) => (f.platform || 'instagram') === 'instagram')) {
+        addNotificationIfUnique('warning', 'Instagram session expired — please log in again', 'Instagram session');
       }
     } else {
       resolveNotificationsBySubstring('Instagram session');
@@ -1392,19 +1584,17 @@ async function checkLoginStatus() {
 
 async function checkTwitterLoginStatus() {
   try {
-    // Check both x.com and twitter.com for actual auth_token cookie
-    const xCookies = await session.defaultSession.cookies.get({ domain: 'x.com' });
-    const twCookies = await session.defaultSession.cookies.get({ domain: 'twitter.com' });
-    const allCookies = [...xCookies, ...twCookies];
-    const authCookie = allCookies.find(c => c.name === 'auth_token' && c.value.length > 0);
+    const [xCookies, twCookies] = await Promise.all([
+      session.defaultSession.cookies.get({ domain: 'x.com', name: 'auth_token' }),
+      session.defaultSession.cookies.get({ domain: 'twitter.com', name: 'auth_token' }),
+    ]);
+    const authCookie = [...xCookies, ...twCookies].find((c) => c.value.length > 0);
     const loggedIn = !!authCookie;
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('login-status', { platform: 'twitter', loggedIn });
-    }
+    sendToMain('login-status', { platform: 'twitter', loggedIn });
     if (!loggedIn) {
       const feeds = store.get('feeds');
-      if (feeds.some(f => f.platform === 'twitter')) {
-        addNotification('warning', 'Twitter/X session expired — please log in again');
+      if (feeds.some((f) => f.platform === 'twitter')) {
+        addNotificationIfUnique('warning', 'Twitter/X session expired — please log in again', 'Twitter/X session');
       }
     } else {
       resolveNotificationsBySubstring('Twitter/X session');
@@ -1422,13 +1612,11 @@ async function checkFacebookLoginStatus() {
       name: 'c_user',
     });
     const loggedIn = cookies.length > 0 && cookies[0].value.length > 0;
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('login-status', { platform: 'facebook', loggedIn });
-    }
+    sendToMain('login-status', { platform: 'facebook', loggedIn });
     if (!loggedIn) {
       const feeds = store.get('feeds');
-      if (feeds.some(f => f.platform === 'facebook')) {
-        addNotification('warning', 'Facebook session expired — please log in again');
+      if (feeds.some((f) => f.platform === 'facebook')) {
+        addNotificationIfUnique('warning', 'Facebook session expired — please log in again', 'Facebook session');
       }
     } else {
       resolveNotificationsBySubstring('Facebook session');
@@ -1441,17 +1629,14 @@ async function checkFacebookLoginStatus() {
 
 async function checkLinkedInLoginStatus() {
   try {
-    // Search all cookies — li_at may be on .linkedin.com, www.linkedin.com, etc.
-    const allCookies = await session.defaultSession.cookies.get({});
-    const authCookie = allCookies.find(c => c.name === 'li_at' && c.value.length > 0 && c.domain.includes('linkedin'));
+    const liCookies = await session.defaultSession.cookies.get({ name: 'li_at' });
+    const authCookie = liCookies.find((c) => c.value.length > 0 && c.domain.includes('linkedin'));
     const loggedIn = !!authCookie;
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('login-status', { platform: 'linkedin', loggedIn });
-    }
+    sendToMain('login-status', { platform: 'linkedin', loggedIn });
     if (!loggedIn) {
       const feeds = store.get('feeds');
-      if (feeds.some(f => f.platform === 'linkedin')) {
-        addNotification('warning', 'LinkedIn session expired — please log in again');
+      if (feeds.some((f) => f.platform === 'linkedin')) {
+        addNotificationIfUnique('warning', 'LinkedIn session expired — please log in again', 'LinkedIn session');
       }
     } else {
       resolveNotificationsBySubstring('LinkedIn session');
@@ -1465,15 +1650,13 @@ async function checkLinkedInLoginStatus() {
 async function checkRedditLoginStatus() {
   try {
     const cookies = await session.defaultSession.cookies.get({ domain: 'reddit.com' });
-    const authCookie = cookies.find(c => (c.name === 'reddit_session' || c.name === 'token' || c.name === 'session') && c.value.length > 0);
+    const authCookie = cookies.find((c) => (c.name === 'reddit_session' || c.name === 'token' || c.name === 'session') && c.value.length > 0);
     const loggedIn = !!authCookie;
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('login-status', { platform: 'reddit', loggedIn });
-    }
+    sendToMain('login-status', { platform: 'reddit', loggedIn });
     if (!loggedIn) {
       const feeds = store.get('feeds');
-      if (feeds.some(f => f.platform === 'reddit')) {
-        addNotification('warning', 'Reddit session expired — please log in again');
+      if (feeds.some((f) => f.platform === 'reddit')) {
+        addNotificationIfUnique('warning', 'Reddit session expired — please log in again', 'Reddit session');
       }
     } else {
       resolveNotificationsBySubstring('Reddit session');
@@ -1487,14 +1670,12 @@ async function checkRedditLoginStatus() {
 async function checkTelegramLoginStatus() {
   try {
     const loggedIn = Boolean(store.get('telegramLoggedIn'));
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('login-status', { platform: 'telegram', loggedIn });
-    }
+    sendToMain('login-status', { platform: 'telegram', loggedIn });
     if (!loggedIn) {
       const feeds = store.get('feeds');
       // Only warn if user has private Telegram channels (public channels do not require login)
-      if (feeds.some(f => f.platform === 'telegram' && (f.isPrivate || String(f.username || '').startsWith('c/') || String(f.username || '').startsWith('invite/')))) {
-        addNotification('warning', 'Telegram session required for private channels — please log in');
+      if (feeds.some((f) => f.platform === 'telegram' && (f.isPrivate || String(f.username || '').startsWith('c/') || String(f.username || '').startsWith('invite/')))) {
+        addNotificationIfUnique('warning', 'Telegram session required for private channels — please log in', 'Telegram session');
       }
     } else {
       resolveNotificationsBySubstring('Telegram session');
@@ -1508,11 +1689,11 @@ async function checkTelegramLoginStatus() {
 // ── Custom Website Login State ─────────────────────────────────────────────
 //
 // loggedIn semantics for custom feeds with usesLogin:
-//   true  → the page itself showed a logged-in session (e.g. a "Log out" link)
-//   false → the page showed a login form / login link / "must be logged in"
-//   null  → not yet verified (site gives no clear signal either way)
-// Cookies are NOT trusted to mean "logged in": many sites (phpBB forums such as
-// Mobilism) set "session" cookies for guests too.
+//   true  -> the page itself showed a logged-in session (e.g. a "Log out" link)
+//   false -> the page showed a login form / login link / "must be logged in"
+//   null  -> not yet verified (site gives no clear signal either way)
+// Cookies are NOT trusted to mean "logged in": many sites (such as phpBB forums)
+// set "session" cookies for guests too.
 
 function getFeedBaseDomain(f) {
   return getDomainPartsFromUrl(f.fullUrl || f.url || '').baseDomain || '';
@@ -1523,9 +1704,7 @@ function isCustomFeedPaused(f) {
 }
 
 function notifyFeedsUpdated() {
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('feeds-updated');
-  }
+  sendToMain('feeds-updated');
 }
 
 /**
@@ -1617,7 +1796,7 @@ function markCustomDomainLoggedIn(domain, username, authCookieNames) {
   store.set('feeds', feeds);
   for (const f of feeds) {
     if ((f.platform || 'instagram') === 'custom' && domain && getFeedBaseDomain(f) === domain) {
-      resolveNotificationsBySubstring(`@${f.username}`);
+      resolveNotificationsForFeed(f.username);
     }
   }
   notifyFeedsUpdated();
@@ -1629,11 +1808,21 @@ function markCustomDomainLoggedIn(domain, username, authCookieNames) {
  */
 async function checkCustomFeedsLoginStatus() {
   try {
-    const feeds = store.get('feeds');
-    let changed = false;
+    const initialFeeds = store.get('feeds') || [];
 
-    // Cache cookies and login state per baseDomain so multiple feeds from the same website stay consistent
+    // Pre-fetch cookies per unique custom domain before mutating live store
     const domainStatusCache = new Map();
+    for (const f of initialFeeds) {
+      if ((f.platform || 'instagram') !== 'custom' || !f.usesLogin) continue;
+      const domain = getFeedBaseDomain(f);
+      if (!domain || domainStatusCache.has(domain)) continue;
+      domainStatusCache.set(domain, await getSiteCookies(f.fullUrl || f.url));
+    }
+
+    // Re-read latest feeds after async cookie queries so concurrent writes are never clobbered
+    const feeds = store.get('feeds') || [];
+    let changed = false;
+    const nowIso = new Date().toISOString();
 
     for (const f of feeds) {
       if ((f.platform || 'instagram') !== 'custom') continue;
@@ -1656,13 +1845,10 @@ async function checkCustomFeedsLoginStatus() {
       const domain = getFeedBaseDomain(f);
       if (!domain) continue;
 
-      let status = domainStatusCache.get(domain);
-      if (!status) {
-        status = await getSiteCookies(f.fullUrl || f.url);
-        domainStatusCache.set(domain, status);
-      }
+      const status = domainStatusCache.get(domain);
+      if (!status) continue;
 
-      // If site is a forum like phpBB (such as Mobilism), verify registered user ID
+      // If site is a phpBB forum, verify registered user ID
       const isPhpBB = isPhpBBSite(status.all, domain);
       if (isPhpBB) {
         if (status.isPhpBBLoggedIn && !f.loginLockedOut) {
@@ -1670,6 +1856,7 @@ async function checkCustomFeedsLoginStatus() {
             f.loggedIn = true;
             f.loginError = false;
             f.loginPaused = false;
+            f.loginPausedAt = null;
             f.lastError = null;
             changed = true;
           }
@@ -1679,6 +1866,7 @@ async function checkCustomFeedsLoginStatus() {
           if (f.loggedIn !== false || !f.loginError || !f.loginPaused) {
             f.loggedIn = false;
             f.loginError = true;
+            if (!f.loginPaused) f.loginPausedAt = nowIso;
             f.loginPaused = true;
             if (!f.lastError || f.lastError.includes('guest session')) {
               f.lastError = 'Session expired — not logged in. Re-login needed.';
@@ -1689,13 +1877,14 @@ async function checkCustomFeedsLoginStatus() {
         }
       }
 
-      // If saved session cookies disappeared entirely → definitely logged out.
+      // If saved session cookies disappeared entirely -> definitely logged out.
       const names = Array.isArray(f.authCookieNames) ? f.authCookieNames : [];
       if (names.length > 0 && f.loggedIn !== false) {
         const present = new Set(status.all.map((c) => c.name));
         if (!names.some((n) => present.has(n))) {
           f.loggedIn = false;
           f.loginError = true;
+          if (!f.loginPaused) f.loginPausedAt = nowIso;
           f.loginPaused = true;
           f.lastError = 'Session expired — login cookies missing. Re-login needed.';
           changed = true;
@@ -1714,15 +1903,22 @@ async function checkCustomFeedsLoginStatus() {
 }
 
 async function checkAllPlatforms() {
-  await checkCustomFeedsLoginStatus();
-  return {
-    instagram: await checkLoginStatus(),
-    twitter: await checkTwitterLoginStatus(),
-    facebook: await checkFacebookLoginStatus(),
-    linkedin: await checkLinkedInLoginStatus(),
-    reddit: await checkRedditLoginStatus(),
-    telegram: await checkTelegramLoginStatus(),
-  };
+  const [, instagram, twitter, facebook, linkedin, reddit, telegram] = await Promise.all([
+    checkCustomFeedsLoginStatus(),
+    checkLoginStatus(),
+    checkTwitterLoginStatus(),
+    checkFacebookLoginStatus(),
+    checkLinkedInLoginStatus(),
+    checkRedditLoginStatus(),
+    checkTelegramLoginStatus(),
+  ]);
+  return { instagram, twitter, facebook, linkedin, reddit, telegram };
+}
+
+async function clearOriginsStorage(origins) {
+  for (const origin of origins) {
+    await session.defaultSession.clearStorageData({ origin });
+  }
 }
 
 // ── IPC Handlers ───────────────────────────────────────────────────────────
@@ -1732,50 +1928,40 @@ ipcMain.handle('get-app-version', () => app.getVersion());
 ipcMain.handle('open-login', () => openLoginWindow());
 ipcMain.handle('check-login', () => checkLoginStatus());
 ipcMain.handle('logout', async () => {
-  await session.defaultSession.clearStorageData({
-    origins: ['https://www.instagram.com', 'https://instagram.com'],
-  });
-  mainWindow.webContents.send('login-status', { platform: 'instagram', loggedIn: false });
+  await clearOriginsStorage(['https://www.instagram.com', 'https://instagram.com']);
+  sendToMain('login-status', { platform: 'instagram', loggedIn: false });
 });
 
 // Twitter auth
 ipcMain.handle('open-twitter-login', () => openTwitterLoginWindow());
 ipcMain.handle('check-twitter-login', () => checkTwitterLoginStatus());
 ipcMain.handle('logout-twitter', async () => {
-  await session.defaultSession.clearStorageData({
-    origins: ['https://x.com', 'https://twitter.com'],
-  });
-  mainWindow.webContents.send('login-status', { platform: 'twitter', loggedIn: false });
+  await clearOriginsStorage(['https://x.com', 'https://twitter.com']);
+  sendToMain('login-status', { platform: 'twitter', loggedIn: false });
 });
 
 // Facebook auth
 ipcMain.handle('open-facebook-login', () => openFacebookLoginWindow());
 ipcMain.handle('check-facebook-login', () => checkFacebookLoginStatus());
 ipcMain.handle('logout-facebook', async () => {
-  await session.defaultSession.clearStorageData({
-    origins: ['https://www.facebook.com', 'https://facebook.com'],
-  });
-  mainWindow.webContents.send('login-status', { platform: 'facebook', loggedIn: false });
+  await clearOriginsStorage(['https://www.facebook.com', 'https://facebook.com']);
+  sendToMain('login-status', { platform: 'facebook', loggedIn: false });
 });
 
 // LinkedIn auth
 ipcMain.handle('open-linkedin-login', () => openLinkedInLoginWindow());
 ipcMain.handle('check-linkedin-login', () => checkLinkedInLoginStatus());
 ipcMain.handle('logout-linkedin', async () => {
-  await session.defaultSession.clearStorageData({
-    origins: ['https://www.linkedin.com', 'https://linkedin.com'],
-  });
-  mainWindow.webContents.send('login-status', { platform: 'linkedin', loggedIn: false });
+  await clearOriginsStorage(['https://www.linkedin.com', 'https://linkedin.com']);
+  sendToMain('login-status', { platform: 'linkedin', loggedIn: false });
 });
 
 // Reddit auth
 ipcMain.handle('open-reddit-login', () => openRedditLoginWindow());
 ipcMain.handle('check-reddit-login', () => checkRedditLoginStatus());
 ipcMain.handle('logout-reddit', async () => {
-  await session.defaultSession.clearStorageData({
-    origins: ['https://www.reddit.com', 'https://reddit.com'],
-  });
-  mainWindow.webContents.send('login-status', { platform: 'reddit', loggedIn: false });
+  await clearOriginsStorage(['https://www.reddit.com', 'https://reddit.com']);
+  sendToMain('login-status', { platform: 'reddit', loggedIn: false });
 });
 
 ipcMain.handle('parse-reddit-url', (_e, input) => {
@@ -1787,10 +1973,8 @@ ipcMain.handle('open-telegram-login', () => openTelegramLoginWindow());
 ipcMain.handle('check-telegram-login', () => checkTelegramLoginStatus());
 ipcMain.handle('logout-telegram', async () => {
   store.set('telegramLoggedIn', false);
-  await session.defaultSession.clearStorageData({
-    origins: ['https://web.telegram.org', 'https://t.me'],
-  });
-  mainWindow.webContents.send('login-status', { platform: 'telegram', loggedIn: false });
+  await clearOriginsStorage(['https://web.telegram.org', 'https://t.me']);
+  sendToMain('login-status', { platform: 'telegram', loggedIn: false });
 });
 ipcMain.handle('list-telegram-channels', async () => {
   return await listTelegramChannels();
@@ -1855,7 +2039,7 @@ ipcMain.handle('force-reset-platform', async (_e, platform) => {
     }
   }
 
-  mainWindow.webContents.send('login-status', { platform, loggedIn: false });
+  sendToMain('login-status', { platform, loggedIn: false });
   return true;
 });
 
@@ -1863,35 +2047,85 @@ ipcMain.handle('get-feeds', async () => {
   return await checkCustomFeedsLoginStatus();
 });
 
-async function addFeedCore(input) {
-  let parsed;
-  const hasExplicitAlias = Boolean(typeof input === 'object' && input !== null && input.alias && String(input.alias).trim());
+function parseFeedCoreInput(input, fallbackFeedKey = '') {
   if (typeof input === 'object' && input !== null) {
-    const rawUrl = (input.targetUrl || input.fullUrl || input.url || '').trim();
+    const rawUrl = String(input.targetUrl || input.fullUrl || input.url || '').trim();
+    const isRedditUrl = /^https?:\/\/(?:[a-zA-Z0-9-]+\.)?reddit\.com(?:\/|$)/i.test(rawUrl)
+      || /^(?:[a-zA-Z0-9-]+\.)?reddit\.com(?:\/|$)/i.test(rawUrl);
     if (input.platform === 'calendar') {
-      parsed = parseCalendarInput(input, { forceCalendar: true });
-    } else if (input.platform === 'reddit' || rawUrl.includes('reddit.com') || /^\/??(?:r|u|user)\//i.test(rawUrl)) {
+      return parseCalendarInput(input, { forceCalendar: true });
+    }
+    if (input.platform === 'reddit' || isRedditUrl || /^\/?(?:r|u|user)\//i.test(rawUrl)) {
       const fromUrl = parseRedditInput(rawUrl) || {};
       const username = input.username || fromUrl.username || 'r-reddit-feed';
       const fullUrl = rawUrl || fromUrl.fullUrl || '';
-      parsed = {
+      return {
         ...fromUrl,
         ...input,
         platform: 'reddit',
         username,
         fullUrl,
         alias: input.alias || fromUrl.alias || username,
-        feedKey: input.feedKey || fromUrl.username || username.replace(/[^a-zA-Z0-9_-]/g, '-'),
+        feedKey: fallbackFeedKey || input.feedKey || fromUrl.username || sanitizeFeedKey(username),
       };
-    } else if (input.platform && input.username) {
-      parsed = input;
-    } else {
-      parsed = parseProfileInput(rawUrl || input);
-      if (parsed && input.alias) parsed.alias = input.alias;
     }
-  } else {
-    parsed = parseProfileInput(input);
+    if (input.platform && input.username) {
+      return input;
+    }
+    if (!rawUrl) return null;
+    const parsed = parseProfileInput(rawUrl);
+    if (parsed && input.alias) parsed.alias = input.alias;
+    return parsed;
   }
+  return parseProfileInput(input);
+}
+
+function buildEmptyPostsErrorMessage(platform, parsed, username) {
+  if (platform === 'txt') {
+    return `Found no entries in ${parsed.fullUrl}. Make sure the file is a valid changelog.`;
+  }
+  if (platform === 'calendar') {
+    return `Found no events in calendar (${parsed.fullUrl}). Make sure the calendar has events and is publicly accessible.`;
+  }
+  if (platform === 'reddit') {
+    return `Found no posts for ${parsed.alias || username} on Reddit. Make sure the subreddit exists or check your search/sort options.`;
+  }
+  if (platform === 'telegram') {
+    return `Found no posts for ${parsed.alias || username} on Telegram. If this is a private channel, make sure you are logged into Telegram.`;
+  }
+  return `Found no posts for @${username} on ${platform}. Make sure you are logged in and the profile is accessible.`;
+}
+
+function resolveProfileUrl(platform, username, parsed, profileData, input, isPrivateTg) {
+  const isOrg = Boolean(
+    username &&
+    typeof username === 'string' &&
+    (username.startsWith('company/') || username.startsWith('showcase/') || username.startsWith('school/'))
+  );
+  const rawFallback = typeof input === 'string' ? input : '';
+  switch (platform) {
+    case 'twitter':
+      return getTwitterProfileUrl(username);
+    case 'facebook':
+      return `https://www.facebook.com/${username}`;
+    case 'linkedin':
+      return isOrg ? `https://www.linkedin.com/${username}` : `https://www.linkedin.com/in/${username}`;
+    case 'txt':
+    case 'reddit':
+      return parsed.fullUrl || rawFallback;
+    case 'calendar':
+      return profileData.siteUrl || parsed.siteUrl || parsed.fullUrl || rawFallback;
+    case 'telegram':
+      return isPrivateTg ? `https://t.me/${username}` : `https://t.me/s/${username}`;
+    case 'instagram':
+    default:
+      return `https://www.instagram.com/${username}/`;
+  }
+}
+
+async function addFeedCore(input) {
+  const hasExplicitAlias = Boolean(typeof input === 'object' && input !== null && input.alias && String(input.alias).trim());
+  const parsed = parseFeedCoreInput(input);
 
   if (!parsed) throw new Error('Invalid URL or username. Supported: Telegram, Reddit, Calendar (.ics / Google / Outlook), Instagram, Twitter/X, Facebook, LinkedIn, any website URL, or .txt URLs');
 
@@ -1903,82 +2137,33 @@ async function addFeedCore(input) {
     return await handleAddCustomFeed(parsed);
   }
 
-  const feeds = store.get('feeds');
-
+  const initialFeeds = store.get('feeds') || [];
   // Use platform+username as unique key so same username on different platforms is allowed
-  if (feeds.find((f) => f.username === username && f.platform === platform)) {
+  if (initialFeeds.find((f) => f.username === username && (f.platform || 'instagram') === platform)) {
     throw new Error(`Already tracking ${parsed.alias || username} on ${platform}`);
   }
 
-  let profileData;
-  if (platform === 'twitter') {
-    profileData = await scrapeTwitterProfile(username);
-  } else if (platform === 'facebook') {
-    profileData = await scrapeFacebookProfile(username, parsed.subTab, parsed.fullUrl);
-  } else if (platform === 'linkedin') {
-    profileData = await scrapeLinkedInProfile(username);
-  } else if (platform === 'txt') {
-    profileData = await scrapeTxtFile(parsed.fullUrl);
-  } else if (platform === 'reddit') {
-    profileData = await scrapeReddit(parsed.fullUrl);
-  } else if (platform === 'calendar') {
-    profileData = await scrapeCalendar(parsed, { feedDir: getFeedDir() });
-  } else if (platform === 'telegram') {
-    profileData = await scrapeTelegramChannel(parsed, {
-      telegramLoggedIn: Boolean(store.get('telegramLoggedIn')),
-    });
-    // If an invite link (invite/HASH) resolved to a permanent channel username (c/12345 or public handle), adopt it
-    if (profileData && profileData.username && profileData.username !== username) {
-      username = profileData.username;
-      if (feeds.find((f) => f.username === username && f.platform === platform)) {
-        throw new Error(`Already tracking ${profileData.fullName || username} on Telegram`);
-      }
+  const profileData = await scrapeFeedByPlatform({ ...parsed, username, platform }, 'Add feed');
+  // If a Telegram invite link resolved to a permanent channel username, adopt it
+  if (platform === 'telegram' && profileData && profileData.username && profileData.username !== username) {
+    username = profileData.username;
+    const latestFeeds = store.get('feeds') || [];
+    if (latestFeeds.find((f) => f.username === username && f.platform === platform)) {
+      throw new Error(`Already tracking ${profileData.fullName || username} on Telegram`);
     }
-  } else {
-    profileData = await scrapeInstagramProfile(username);
   }
 
-  if (profileData.posts.length < 1) {
-    throw new Error(
-      platform === 'txt'
-        ? `Found no entries in ${parsed.fullUrl}. Make sure the file is a valid changelog.`
-        : platform === 'calendar'
-          ? `Found no events in calendar (${parsed.fullUrl}). Make sure the calendar has events and is publicly accessible.`
-          : platform === 'reddit'
-            ? `Found no posts for ${parsed.alias || username} on Reddit. Make sure the subreddit exists or check your search/sort options.`
-            : platform === 'telegram'
-              ? `Found no posts for ${parsed.alias || username} on Telegram. If this is a private channel, make sure you are logged into Telegram.`
-              : `Found no posts for @${username} on ${platform}. ` +
-                'Make sure you are logged in and the profile is accessible.'
-    );
+  if (!profileData || !Array.isArray(profileData.posts) || profileData.posts.length < 1) {
+    throw new Error(buildEmptyPostsErrorMessage(platform, parsed, username));
   }
 
   // Re-focus main window after hidden scraper window was destroyed
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.focus();
 
-  const isOrg = Boolean(username && typeof username === 'string' && (username.startsWith('company/') || username.startsWith('showcase/') || username.startsWith('school/')));
   const isPrivateTg = platform === 'telegram' && Boolean(profileData.isPrivate ?? parsed.isPrivate ?? username.startsWith('c/'));
-  const profileUrls = {
-    twitter: getTwitterProfileUrl(username),
-    facebook: `https://www.facebook.com/${username}`,
-    instagram: `https://www.instagram.com/${username}/`,
-    linkedin: isOrg ? `https://www.linkedin.com/${username}` : `https://www.linkedin.com/in/${username}`,
-    txt: parsed.fullUrl || (typeof input === 'string' ? input : ''),
-    reddit: parsed.fullUrl || (typeof input === 'string' ? input : ''),
-    calendar: profileData.siteUrl || parsed.siteUrl || parsed.fullUrl || (typeof input === 'string' ? input : ''),
-    telegram: isPrivateTg
-      ? `https://t.me/${username}`
-      : `https://t.me/s/${username}`,
-  };
-
-  // Clean feedKey for safe filenames and URL routes
-  const feedKey = (parsed.feedKey || username).replace(/[^a-zA-Z0-9_-]/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '');
-
-  const realPostsAdd = profileData.posts.filter(p => !p.timestampEstimated && p.timestamp);
-  const postsWithTsAdd = realPostsAdd.length > 0 ? realPostsAdd : profileData.posts.filter(p => p.timestamp);
-  const latestPostDate = postsWithTsAdd.length > 0
-    ? new Date(Math.max(...postsWithTsAdd.map(p => new Date(p.timestamp).getTime()))).toISOString()
-    : null;
+  const profileUrl = resolveProfileUrl(platform, username, parsed, profileData, input, isPrivateTg);
+  const feedKey = sanitizeFeedKey(parsed.feedKey || username);
+  const latestPostDate = computeLatestPostDate(profileData.posts, null);
 
   const defaultAlias =
     (platform === 'calendar' && !hasExplicitAlias && profileData.fullName ? profileData.fullName : null) ||
@@ -1986,7 +2171,7 @@ async function addFeedCore(input) {
     (platform === 'telegram' && isPrivateTg && profileData.fullName ? profileData.fullName : username);
 
   const entry = {
-    url: profileUrls[platform] || profileUrls.instagram,
+    url: profileUrl,
     username,
     feedKey,
     platform,
@@ -1997,8 +2182,8 @@ async function addFeedCore(input) {
     siteUrl: platform === 'calendar' ? (profileData.siteUrl || parsed.siteUrl || parsed.fullUrl) : undefined,
     subTab: parsed.subTab || null,
     fullUrl: platform === 'twitter'
-      ? profileUrls.twitter
-      : (parsed.fullUrl || (platform === 'txt' || platform === 'reddit' || platform === 'telegram' || platform === 'calendar' ? profileUrls[platform] : null)),
+      ? profileUrl
+      : (parsed.fullUrl || (platform === 'txt' || platform === 'reddit' || platform === 'telegram' || platform === 'calendar' ? profileUrl : null)),
     alias: defaultAlias,
     directExternalLink: Boolean(parsed.directExternalLink),
     filterKeywords: parsed.filterKeywords || [],
@@ -2006,9 +2191,6 @@ async function addFeedCore(input) {
     postCount: profileData.posts.length,
     latestPostDate,
   };
-
-  feeds.push(entry);
-  store.set('feeds', feeds);
 
   profileData.feedKey = feedKey;
   profileData.alias = entry.alias;
@@ -2018,13 +2200,17 @@ async function addFeedCore(input) {
   const genResultAdd = await generateFeed(feedKey, profileData, store, platform);
   if (genResultAdd && typeof genResultAdd.postCount === 'number') {
     entry.postCount = genResultAdd.postCount;
-    store.set('feeds', feeds);
   }
 
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('feeds-updated');
+  // Re-read latest feeds right before writing so concurrent updates aren't clobbered
+  const freshFeeds = store.get('feeds') || [];
+  if (freshFeeds.find((f) => f.username === username && (f.platform || 'instagram') === platform)) {
+    throw new Error(`Already tracking ${parsed.alias || username} on ${platform}`);
   }
+  freshFeeds.push(entry);
+  store.set('feeds', freshFeeds);
 
+  notifyFeedsUpdated();
   return entry;
 }
 
@@ -2038,7 +2224,7 @@ ipcMain.handle('add-feed', async (_e, input) => {
  */
 async function reconfigureFeedCore(oldUsername, oldPlatform, input) {
   const origPlat = oldPlatform || 'instagram';
-  const existingFeeds = store.get('feeds');
+  const existingFeeds = store.get('feeds') || [];
   const existingIdx = existingFeeds.findIndex(
     (f) => f.username === oldUsername && (f.platform || 'instagram') === origPlat
   );
@@ -2047,34 +2233,8 @@ async function reconfigureFeedCore(oldUsername, oldPlatform, input) {
   }
   const existing = existingFeeds[existingIdx];
 
-  let parsed;
   const hasExplicitAlias = Boolean(typeof input === 'object' && input !== null && input.alias && String(input.alias).trim());
-  if (typeof input === 'object' && input !== null) {
-    const rawUrl = (input.targetUrl || input.fullUrl || input.url || '').trim();
-    if (input.platform === 'calendar') {
-      parsed = parseCalendarInput(input, { forceCalendar: true });
-    } else if (input.platform === 'reddit' || rawUrl.includes('reddit.com') || /^\/??(?:r|u|user)\//i.test(rawUrl)) {
-      const fromUrl = parseRedditInput(rawUrl) || {};
-      const username = input.username || fromUrl.username || 'r-reddit-feed';
-      const fullUrl = rawUrl || fromUrl.fullUrl || '';
-      parsed = {
-        ...fromUrl,
-        ...input,
-        platform: 'reddit',
-        username,
-        fullUrl,
-        alias: input.alias || fromUrl.alias || username,
-        feedKey: existing.feedKey || fromUrl.username || username.replace(/[^a-zA-Z0-9_-]/g, '-'),
-      };
-    } else if (input.platform && input.username) {
-      parsed = input;
-    } else {
-      parsed = parseProfileInput(rawUrl || input);
-      if (parsed && input.alias) parsed.alias = input.alias;
-    }
-  } else {
-    parsed = parseProfileInput(input);
-  }
+  const parsed = parseFeedCoreInput(input, existing.feedKey || '');
 
   if (!parsed) {
     throw new Error('Invalid URL or username. Supported: Telegram, Reddit, Calendar (.ics / Google / Outlook), Instagram, Twitter/X, Facebook, LinkedIn, any website URL, or .txt URLs');
@@ -2095,75 +2255,27 @@ async function reconfigureFeedCore(oldUsername, oldPlatform, input) {
     throw new Error(`Already tracking ${parsed.alias || username} on ${platform}`);
   }
 
-  let profileData;
-  if (platform === 'twitter') {
-    profileData = await scrapeTwitterProfile(username);
-  } else if (platform === 'facebook') {
-    profileData = await scrapeFacebookProfile(username, parsed.subTab, parsed.fullUrl);
-  } else if (platform === 'linkedin') {
-    profileData = await scrapeLinkedInProfile(username);
-  } else if (platform === 'txt') {
-    profileData = await scrapeTxtFile(parsed.fullUrl);
-  } else if (platform === 'reddit') {
-    profileData = await scrapeReddit(parsed.fullUrl);
-  } else if (platform === 'calendar') {
-    profileData = await scrapeCalendar(parsed, { feedDir: getFeedDir() });
-  } else if (platform === 'telegram') {
-    profileData = await scrapeTelegramChannel(parsed, {
-      telegramLoggedIn: Boolean(store.get('telegramLoggedIn')),
-    });
-    if (profileData && profileData.username && profileData.username !== username) {
-      username = profileData.username;
-      if (existingFeeds.some((f, idx) => idx !== existingIdx && f.username === username && (f.platform || 'instagram') === platform)) {
-        throw new Error(`Already tracking ${profileData.fullName || username} on Telegram`);
-      }
+  const profileData = await scrapeFeedByPlatform({ ...parsed, username, platform }, 'Reconfigure feed');
+  if (platform === 'telegram' && profileData && profileData.username && profileData.username !== username) {
+    username = profileData.username;
+    const latestFeeds = store.get('feeds') || [];
+    if (latestFeeds.some((f) => !(f.username === oldUsername && (f.platform || 'instagram') === origPlat) && f.username === username && f.platform === platform)) {
+      throw new Error(`Already tracking ${profileData.fullName || username} on Telegram`);
     }
-  } else {
-    profileData = await scrapeInstagramProfile(username);
   }
 
-  if (profileData.posts.length < 1) {
-    throw new Error(
-      platform === 'txt'
-        ? `Found no entries in ${parsed.fullUrl}. Make sure the file is a valid changelog.`
-        : platform === 'calendar'
-          ? `Found no events in calendar (${parsed.fullUrl}). Make sure the calendar has events and is publicly accessible.`
-          : platform === 'reddit'
-            ? `Found no posts for ${parsed.alias || username} on Reddit. Make sure the subreddit exists or check your search/sort options.`
-            : platform === 'telegram'
-              ? `Found no posts for ${parsed.alias || username} on Telegram. If this is a private channel, make sure you are logged into Telegram.`
-              : `Found no posts for @${username} on ${platform}. Make sure you are logged in and the profile is accessible.`
-    );
+  if (!profileData || !Array.isArray(profileData.posts) || profileData.posts.length < 1) {
+    throw new Error(buildEmptyPostsErrorMessage(platform, parsed, username));
   }
 
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.focus();
 
-  const isOrg = Boolean(username && typeof username === 'string' && (username.startsWith('company/') || username.startsWith('showcase/') || username.startsWith('school/')));
   const isPrivateTg = platform === 'telegram' && Boolean(profileData.isPrivate ?? parsed.isPrivate ?? username.startsWith('c/'));
-  const profileUrls = {
-    twitter: getTwitterProfileUrl(username),
-    facebook: `https://www.facebook.com/${username}`,
-    instagram: `https://www.instagram.com/${username}/`,
-    linkedin: isOrg ? `https://www.linkedin.com/${username}` : `https://www.linkedin.com/in/${username}`,
-    txt: parsed.fullUrl || (typeof input === 'string' ? input : ''),
-    reddit: parsed.fullUrl || (typeof input === 'string' ? input : ''),
-    calendar: profileData.siteUrl || parsed.siteUrl || parsed.fullUrl || (typeof input === 'string' ? input : ''),
-    telegram: isPrivateTg
-      ? `https://t.me/${username}`
-      : `https://t.me/s/${username}`,
-  };
+  const profileUrl = resolveProfileUrl(platform, username, parsed, profileData, input, isPrivateTg);
 
   // Preserve the existing feedKey so RSS reader subscriptions never break
-  const feedKey = (existing.feedKey || existing.username)
-    .replace(/[^a-zA-Z0-9_-]/g, '-')
-    .replace(/-+/g, '-')
-    .replace(/^-|-$/g, '') || username.replace(/[^a-zA-Z0-9_-]/g, '-');
-
-  const realPosts = profileData.posts.filter(p => !p.timestampEstimated && p.timestamp);
-  const postsWithTs = realPosts.length > 0 ? realPosts : profileData.posts.filter(p => p.timestamp);
-  const latestPostDate = postsWithTs.length > 0
-    ? new Date(Math.max(...postsWithTs.map(p => new Date(p.timestamp).getTime()))).toISOString()
-    : null;
+  const feedKey = sanitizeFeedKey(existing.feedKey || existing.username || username);
+  const latestPostDate = computeLatestPostDate(profileData.posts, null);
 
   const resolvedAlias =
     (hasExplicitAlias ? String(input.alias).trim() : null) ||
@@ -2173,7 +2285,7 @@ async function reconfigureFeedCore(oldUsername, oldPlatform, input) {
     (platform === 'telegram' && isPrivateTg && profileData.fullName ? profileData.fullName : username);
 
   const updatedEntry = {
-    url: profileUrls[platform] || profileUrls.instagram,
+    url: profileUrl,
     username,
     feedKey,
     platform,
@@ -2184,8 +2296,8 @@ async function reconfigureFeedCore(oldUsername, oldPlatform, input) {
     siteUrl: platform === 'calendar' ? (profileData.siteUrl || parsed.siteUrl || parsed.fullUrl) : undefined,
     subTab: parsed.subTab || null,
     fullUrl: platform === 'twitter'
-      ? profileUrls.twitter
-      : (parsed.fullUrl || (platform === 'txt' || platform === 'reddit' || platform === 'telegram' || platform === 'calendar' ? profileUrls[platform] : null)),
+      ? profileUrl
+      : (parsed.fullUrl || (platform === 'txt' || platform === 'reddit' || platform === 'telegram' || platform === 'calendar' ? profileUrl : null)),
     alias: resolvedAlias,
     directExternalLink: typeof parsed.directExternalLink === 'boolean'
       ? parsed.directExternalLink
@@ -2197,8 +2309,18 @@ async function reconfigureFeedCore(oldUsername, oldPlatform, input) {
     latestPostDate,
   };
 
-  // Re-read store right before writing so concurrent updates aren't clobbered
-  const freshFeeds = store.get('feeds');
+  profileData.feedKey = feedKey;
+  profileData.alias = updatedEntry.alias;
+  profileData.fullUrl = updatedEntry.fullUrl || updatedEntry.url;
+  profileData.directExternalLink = Boolean(updatedEntry.directExternalLink);
+  profileData.filterKeywords = updatedEntry.filterKeywords;
+  const genResult = await generateFeed(feedKey, profileData, store, platform);
+  if (genResult && typeof genResult.postCount === 'number') {
+    updatedEntry.postCount = genResult.postCount;
+  }
+
+  // Re-read store right before writing so concurrent updates aren't clobbered (single write)
+  const freshFeeds = store.get('feeds') || [];
   const freshIdx = freshFeeds.findIndex(
     (f) => f.username === oldUsername && (f.platform || 'instagram') === origPlat
   );
@@ -2209,34 +2331,15 @@ async function reconfigureFeedCore(oldUsername, oldPlatform, input) {
   }
   store.set('feeds', freshFeeds);
 
-  profileData.feedKey = feedKey;
-  profileData.alias = updatedEntry.alias;
-  profileData.fullUrl = updatedEntry.fullUrl || updatedEntry.url;
-  profileData.directExternalLink = Boolean(updatedEntry.directExternalLink);
-  profileData.filterKeywords = updatedEntry.filterKeywords;
-  const genResult = await generateFeed(feedKey, profileData, store, platform);
-  if (genResult && typeof genResult.postCount === 'number') {
-    const postCountFeeds = store.get('feeds');
-    const pcIdx = postCountFeeds.findIndex((f) => f.username === username && (f.platform || 'instagram') === platform);
-    if (pcIdx !== -1) {
-      postCountFeeds[pcIdx].postCount = genResult.postCount;
-      updatedEntry.postCount = genResult.postCount;
-      store.set('feeds', postCountFeeds);
-    }
-  }
-
   // Resolve any previous errors or stale warnings for old and new usernames
-  resolveNotificationsBySubstring(`@${oldUsername}`);
+  resolveNotificationsForFeed(oldUsername);
   removeStaleNotificationsForFeed(oldUsername);
   if (username !== oldUsername) {
-    resolveNotificationsBySubstring(`@${username}`);
+    resolveNotificationsForFeed(username);
     removeStaleNotificationsForFeed(username);
   }
 
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('feeds-updated');
-  }
-
+  notifyFeedsUpdated();
   return updatedEntry;
 }
 
@@ -2254,11 +2357,11 @@ async function saveCustomFeedCore({ pageUrl, selector, feedName, scrollSelector,
   // Re-focus main window
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.focus();
 
-  const feeds = store.get('feeds');
+  const initialFeeds = store.get('feeds') || [];
 
   // Prevent exact duplicate custom URL tracking while allowing multiple feeds from the same domain.
   const normalizedPageUrl = normalizeUrlForComparison(pageUrl);
-  if (feeds.find((f) =>
+  if (initialFeeds.find((f) =>
     f.platform === 'custom' && normalizeUrlForComparison(f.fullUrl || f.url) === normalizedPageUrl
   )) {
     throw new Error(`Already tracking this custom URL: ${pageUrl}`);
@@ -2267,15 +2370,9 @@ async function saveCustomFeedCore({ pageUrl, selector, feedName, scrollSelector,
   // Keep a stable internal username (ID) derived from URL, not display feedName.
   const baseUsername = (feedName || 'custom-feed')
     .toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'custom-feed';
-  const username = ensureUniqueCustomUsername(baseUsername, feeds, normalizedPageUrl);
-
-  const feedKey = username.replace(/\//g, '-');
-
-  const realPostsAdd = profileData.posts.filter(p => !p.timestampEstimated && p.timestamp);
-  const postsWithTsAdd = realPostsAdd.length > 0 ? realPostsAdd : profileData.posts.filter(p => p.timestamp);
-  const latestPostDate = postsWithTsAdd.length > 0
-    ? new Date(Math.max(...postsWithTsAdd.map(p => new Date(p.timestamp).getTime()))).toISOString()
-    : null;
+  const username = ensureUniqueCustomUsername(baseUsername, initialFeeds, normalizedPageUrl);
+  const feedKey = sanitizeFeedKey(username);
+  const latestPostDate = computeLatestPostDate(profileData.posts, null);
 
   const isCustomLoggedIn = Boolean(usesLogin) && loginState === 'logged-in';
   const isCustomLoggedOut = Boolean(usesLogin) && loginState === 'logged-out';
@@ -2294,6 +2391,7 @@ async function saveCustomFeedCore({ pageUrl, selector, feedName, scrollSelector,
     loggedIn: isCustomLoggedIn,
     loginError: isCustomLoggedOut,
     loginPaused: isCustomLoggedOut,
+    loginPausedAt: isCustomLoggedOut ? new Date().toISOString() : null,
     authCookieNames: Array.isArray(authCookieNames) ? authCookieNames : [],
     lastError: isCustomLoggedOut ? 'Login session required. Click Re-login to sign in.' : null,
     alias: feedName || username,
@@ -2303,9 +2401,6 @@ async function saveCustomFeedCore({ pageUrl, selector, feedName, scrollSelector,
     latestPostDate,
   };
 
-  feeds.push(entry);
-  store.set('feeds', feeds);
-
   profileData.feedKey = feedKey;
   profileData.alias = entry.alias;
   profileData.fullUrl = entry.fullUrl;
@@ -2313,23 +2408,23 @@ async function saveCustomFeedCore({ pageUrl, selector, feedName, scrollSelector,
   const genResultCustom = await generateFeed(feedKey, profileData, store, 'custom');
   if (genResultCustom && typeof genResultCustom.postCount === 'number') {
     entry.postCount = genResultCustom.postCount;
-    store.set('feeds', feeds);
   }
 
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('feeds-updated');
-  }
+  const freshFeeds = store.get('feeds') || [];
+  freshFeeds.push(entry);
+  store.set('feeds', freshFeeds);
 
+  notifyFeedsUpdated();
   return entry;
 }
 
 async function handleAddCustomFeed(parsed) {
-  isCustomLoginWindowOpen = true;
+  customLoginWindowCount += 1;
   try {
     const result = await startCustomWizard(parsed.fullUrl, mainWindow);
     return await saveCustomFeedCore({ ...result, pageUrl: result.pageUrl || parsed.fullUrl });
   } finally {
-    isCustomLoginWindowOpen = false;
+    customLoginWindowCount = Math.max(0, customLoginWindowCount - 1);
   }
 }
 
@@ -2341,18 +2436,18 @@ async function updateCustomFeedCore(existingUsername, { pageUrl, selector, feedN
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.focus();
 
   const origPlat = existingPlatform || 'custom';
-  const feeds = store.get('feeds');
-  const existingIdx = feeds.findIndex(
+  const initialFeeds = store.get('feeds') || [];
+  const existingIdx = initialFeeds.findIndex(
     (f) => f.username === existingUsername && (f.platform || 'instagram') === origPlat
   );
   if (existingIdx === -1) {
     throw new Error('Feed not found');
   }
-  const existing = feeds[existingIdx];
+  const existing = initialFeeds[existingIdx];
 
   // Prevent colliding with a DIFFERENT custom feed's URL
   const normalizedPageUrl = normalizeUrlForComparison(pageUrl);
-  if (feeds.some((f, idx) =>
+  if (initialFeeds.some((f, idx) =>
     idx !== existingIdx &&
     f.platform === 'custom' &&
     normalizeUrlForComparison(f.fullUrl || f.url) === normalizedPageUrl
@@ -2362,13 +2457,8 @@ async function updateCustomFeedCore(existingUsername, { pageUrl, selector, feedN
 
   // Keep existing username and feedKey so RSS reader subscriptions never break
   const username = existing.username;
-  const feedKey = (existing.feedKey || username).replace(/\//g, '-');
-
-  const realPosts = profileData.posts.filter(p => !p.timestampEstimated && p.timestamp);
-  const postsWithTs = realPosts.length > 0 ? realPosts : profileData.posts.filter(p => p.timestamp);
-  const latestPostDate = postsWithTs.length > 0
-    ? new Date(Math.max(...postsWithTs.map(p => new Date(p.timestamp).getTime()))).toISOString()
-    : null;
+  const feedKey = sanitizeFeedKey(existing.feedKey || username);
+  const latestPostDate = computeLatestPostDate(profileData.posts, null);
 
   const resolvedUsesLogin = typeof usesLogin === 'boolean' ? usesLogin : Boolean(existing.usesLogin);
   const isCustomLoggedIn = resolvedUsesLogin && loginState === 'logged-in';
@@ -2400,44 +2490,41 @@ async function updateCustomFeedCore(existingUsername, { pageUrl, selector, feedN
     latestPostDate,
   };
 
-  feeds[existingIdx] = updatedEntry;
-  store.set('feeds', feeds);
-
   profileData.feedKey = feedKey;
   profileData.alias = updatedEntry.alias;
   profileData.fullUrl = updatedEntry.fullUrl;
   profileData.filterKeywords = updatedEntry.filterKeywords;
   const genResultCustom = await generateFeed(feedKey, profileData, store, 'custom');
   if (genResultCustom && typeof genResultCustom.postCount === 'number') {
-    const freshFeeds = store.get('feeds');
-    const idx = freshFeeds.findIndex((f) => f.username === username && (f.platform || 'instagram') === 'custom');
-    if (idx !== -1) {
-      freshFeeds[idx].postCount = genResultCustom.postCount;
-      updatedEntry.postCount = genResultCustom.postCount;
-      store.set('feeds', freshFeeds);
-    }
+    updatedEntry.postCount = genResultCustom.postCount;
   }
 
-  resolveNotificationsBySubstring(`@${existingUsername}`);
+  const freshFeeds = store.get('feeds') || [];
+  const idx = freshFeeds.findIndex((f) => f.username === existingUsername && (f.platform || 'instagram') === origPlat);
+  if (idx !== -1) {
+    freshFeeds[idx] = updatedEntry;
+  } else {
+    freshFeeds.push(updatedEntry);
+  }
+  store.set('feeds', freshFeeds);
+
+  resolveNotificationsForFeed(existingUsername);
   removeStaleNotificationsForFeed(existingUsername);
-
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('feeds-updated');
-  }
+  notifyFeedsUpdated();
 
   return updatedEntry;
 }
 
 async function handleReconfigureCustomFeed(existingUsername, existingPlatform = 'custom', overrideUrl = null) {
   const origPlat = existingPlatform || 'custom';
-  const feeds = store.get('feeds');
+  const feeds = store.get('feeds') || [];
   const existing = feeds.find((f) => f.username === existingUsername && (f.platform || 'instagram') === origPlat);
   if (!existing) {
     throw new Error('Feed not found');
   }
 
   const startUrl = overrideUrl || existing.fullUrl || existing.url;
-  isCustomLoginWindowOpen = true;
+  customLoginWindowCount += 1;
   try {
     const result = await startCustomWizard(startUrl, mainWindow, {
       isReconfigure: true,
@@ -2465,9 +2552,7 @@ async function handleReconfigureCustomFeed(existingUsername, existingPlatform = 
         refreshError = err.message;
       }
 
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('feeds-updated');
-      }
+      notifyFeedsUpdated();
 
       return {
         loginOnly: true,
@@ -2485,7 +2570,7 @@ async function handleReconfigureCustomFeed(existingUsername, existingPlatform = 
       origPlat
     );
   } finally {
-    isCustomLoginWindowOpen = false;
+    customLoginWindowCount = Math.max(0, customLoginWindowCount - 1);
   }
 }
 
@@ -2535,12 +2620,6 @@ function ensureUniqueCustomUsername(baseUsername, feeds, uniquenessSeed) {
   return candidate;
 }
 
-ipcMain.handle('start-custom-feed', async (_e, url) => {
-  const parsed = parseProfileInput(url);
-  if (!parsed) throw new Error('Invalid URL');
-  return await handleAddCustomFeed(parsed);
-});
-
 ipcMain.handle('reconfigure-custom-feed', async (_e, username) => {
   return await handleReconfigureCustomFeed(username, 'custom');
 });
@@ -2556,10 +2635,20 @@ ipcMain.handle('toggle-feed-boost', (_e, username, platform) => {
   return feeds[idx];
 });
 
+function unescapeXmlEntities(str) {
+  return String(str || '')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
 async function renameFeedCore(username, platform, newAlias, filterKeywords, usesLogin) {
-  const fs = require('fs');
-  const feedDir = require('./rss-generator').getFeedDir();
-  const currentFeeds = store.get('feeds');
+  const feedDir = getFeedDir();
+  const plat = platform || 'instagram';
+  const currentFeeds = store.get('feeds') || [];
   let targetFeed = null;
   let oldFeedKey = '';
   let newFeedKey = '';
@@ -2568,20 +2657,33 @@ async function renameFeedCore(username, platform, newAlias, filterKeywords, uses
   // Parse and clean filterKeywords
   let parsedKeywords = null;
   if (Array.isArray(filterKeywords)) {
-    parsedKeywords = filterKeywords.map(k => String(k).trim()).filter(Boolean);
+    parsedKeywords = filterKeywords.map((k) => String(k).trim()).filter(Boolean);
   } else if (typeof filterKeywords === 'string') {
-    parsedKeywords = filterKeywords.split(/[,\n]+/).map(k => k.trim()).filter(Boolean);
+    parsedKeywords = filterKeywords.split(/[,\n]+/).map((k) => k.trim()).filter(Boolean);
   }
 
+  // Track existing feed keys owned by OTHER feeds so we never overwrite another feed's files
+  const otherFeedKeys = new Set(
+    currentFeeds
+      .filter((f) => !(f.username === username && (f.platform || 'instagram') === plat))
+      .map((f) => sanitizeFeedKey(f.feedKey || f.username))
+  );
+
   const feeds = currentFeeds.map((f) => {
-    if (f.username === username && (f.platform || 'instagram') === (platform || 'instagram')) {
+    if (f.username === username && (f.platform || 'instagram') === plat) {
       aliasToUse = (newAlias && typeof newAlias === 'string' && newAlias.trim()) ? newAlias.trim() : (f.alias || f.username);
-      oldFeedKey = (f.feedKey || f.username).replace(/\//g, '-');
-      // Sanitize alias to create a URL-safe feed key
-      newFeedKey = aliasToUse
+      oldFeedKey = sanitizeFeedKey(f.feedKey || f.username);
+      // Sanitize alias to create a unique URL-safe feed key
+      const candidateBase = aliasToUse
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, '-')
         .replace(/^-+|-+$/g, '') || oldFeedKey;
+      newFeedKey = candidateBase;
+      if (newFeedKey !== oldFeedKey && otherFeedKeys.has(newFeedKey)) {
+        let suffix = 2;
+        while (otherFeedKeys.has(`${candidateBase}-${suffix}`)) suffix += 1;
+        newFeedKey = `${candidateBase}-${suffix}`;
+      }
 
       const oldRss = path.join(feedDir, `${oldFeedKey}.rss.xml`);
       const oldAtom = path.join(feedDir, `${oldFeedKey}.atom.xml`);
@@ -2603,6 +2705,10 @@ async function renameFeedCore(username, platform, newAlias, filterKeywords, uses
         if (!usesLogin) {
           customLoginUpdates.loggedIn = false;
           customLoginUpdates.loginError = false;
+          customLoginUpdates.loginPaused = false;
+          customLoginUpdates.loginPausedAt = null;
+          customLoginUpdates.loginLockedOut = false;
+          customLoginUpdates.lastError = null;
         }
       }
       f = { ...f, alias: aliasToUse, feedKey: newFeedKey, filterKeywords: activeKeywords, ...customLoginUpdates };
@@ -2639,12 +2745,13 @@ async function renameFeedCore(username, platform, newAlias, filterKeywords, uses
             const descMatch = itemXml.match(/<description>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/description>/i);
             const dateMatch = itemXml.match(/<pubDate>([\s\S]*?)<\/pubDate>/i);
             const contentMatch = itemXml.match(/<content:encoded>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/content:encoded>/i);
+            const parsedDateMs = dateMatch ? new Date(dateMatch[1]).getTime() : NaN;
             parsedPosts.push({
-              title: titleMatch ? titleMatch[1].trim() : '',
-              permalink: linkMatch ? linkMatch[1].trim() : '',
-              description: descMatch ? descMatch[1].trim() : '',
-              caption: descMatch ? descMatch[1].trim() : '',
-              timestamp: dateMatch ? new Date(dateMatch[1]).toISOString() : new Date().toISOString(),
+              title: titleMatch ? unescapeXmlEntities(titleMatch[1].trim()) : '',
+              permalink: linkMatch ? unescapeXmlEntities(linkMatch[1].trim()) : '',
+              description: descMatch ? unescapeXmlEntities(descMatch[1].trim()) : '',
+              caption: descMatch ? unescapeXmlEntities(descMatch[1].trim()) : '',
+              timestamp: Number.isFinite(parsedDateMs) ? new Date(parsedDateMs).toISOString() : new Date().toISOString(),
               content: contentMatch ? contentMatch[1].trim() : ''
             });
           }
@@ -2668,11 +2775,11 @@ async function renameFeedCore(username, platform, newAlias, filterKeywords, uses
         profileData.fullUrl = targetFeed.fullUrl || targetFeed.url;
         profileData.directExternalLink = Boolean(targetFeed.directExternalLink);
         profileData.filterKeywords = targetFeed.filterKeywords || [];
-        const result = await generateFeed(targetFeed.feedKey, profileData, store, targetFeed.platform || platform);
+        const result = await generateFeed(targetFeed.feedKey, profileData, store, targetFeed.platform || plat);
 
         if (result && typeof result.postCount === 'number') {
-          const freshFeeds = store.get('feeds');
-          const idx = freshFeeds.findIndex(f => f.username === username && (f.platform || 'instagram') === (platform || 'instagram'));
+          const freshFeeds = store.get('feeds') || [];
+          const idx = freshFeeds.findIndex((f) => f.username === username && (f.platform || 'instagram') === plat);
           if (idx !== -1) {
             freshFeeds[idx].postCount = result.postCount;
             store.set('feeds', freshFeeds);
@@ -2684,10 +2791,7 @@ async function renameFeedCore(username, platform, newAlias, filterKeywords, uses
     }
   }
 
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('feeds-updated');
-  }
-
+  notifyFeedsUpdated();
   return await checkCustomFeedsLoginStatus();
 }
 
@@ -2696,51 +2800,47 @@ ipcMain.handle('rename-feed', (_e, username, platform, newAlias, filterKeywords,
 });
 
 ipcMain.handle('remove-feed', (_e, username, platform) => {
-  const feeds = store.get('feeds').filter((f) =>
-    !(f.username === username && (f.platform || 'instagram') === (platform || 'instagram'))
+  const plat = platform || 'instagram';
+  const currentFeeds = store.get('feeds') || [];
+  const removed = currentFeeds.find(
+    (f) => f.username === username && (f.platform || 'instagram') === plat
+  );
+  const feeds = currentFeeds.filter(
+    (f) => !(f.username === username && (f.platform || 'instagram') === plat)
   );
   store.set('feeds', feeds);
+
+  // Clean up orphaned XML/data files on disk if no other feed shares this feedKey
+  if (removed) {
+    const key = sanitizeFeedKey(removed.feedKey || removed.username);
+    const keyStillUsed = feeds.some((f) => sanitizeFeedKey(f.feedKey || f.username) === key);
+    if (!keyStillUsed) {
+      const feedDir = getFeedDir();
+      for (const ext of ['.rss.xml', '.atom.xml', '.data.json']) {
+        try {
+          const filePath = path.join(feedDir, `${key}${ext}`);
+          if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+        } catch (_) {}
+      }
+    }
+    resolveNotificationsForFeed(username);
+    removeStaleNotificationsForFeed(username);
+  }
+
+  notifyFeedsUpdated();
   return feeds;
 });
 
 async function refreshFeedCore(username, platform) {
   platform = platform || 'instagram';
+  const initialFeed = (store.get('feeds') || []).find(
+    (f) => f.username === username && (f.platform || 'instagram') === platform
+  );
+  const scrapeTarget = initialFeed || { username, platform };
+
   let profileData;
   try {
-    if (platform === 'twitter') {
-      profileData = await scrapeTwitterProfile(username);
-    } else if (platform === 'facebook') {
-      const feedEntry = store.get('feeds').find((f) => f.username === username && f.platform === 'facebook');
-      profileData = await scrapeFacebookProfile(username, feedEntry?.subTab, feedEntry?.fullUrl);
-    } else if (platform === 'linkedin') {
-      profileData = await scrapeLinkedInProfile(username);
-    } else if (platform === 'txt') {
-      const feedEntry = store.get('feeds').find((f) => f.username === username && f.platform === 'txt');
-      profileData = await scrapeTxtFile(feedEntry?.fullUrl || feedEntry?.url);
-    } else if (platform === 'reddit') {
-      const feedEntry = store.get('feeds').find((f) => f.username === username && f.platform === 'reddit');
-      profileData = await scrapeReddit(feedEntry?.fullUrl || feedEntry?.url);
-    } else if (platform === 'telegram') {
-      const feedEntry = store.get('feeds').find((f) => f.username === username && f.platform === 'telegram');
-      profileData = await scrapeTelegramChannel(feedEntry || username, {
-        telegramLoggedIn: Boolean(store.get('telegramLoggedIn')),
-      });
-    } else if (platform === 'calendar') {
-      const feedEntry = store.get('feeds').find((f) => f.username === username && f.platform === 'calendar');
-      profileData = await scrapeCalendar(feedEntry || username, { feedDir: getFeedDir() });
-    } else if (platform === 'custom') {
-      const feedEntry = store.get('feeds').find((f) => f.username === username && f.platform === 'custom');
-      profileData = await scrapeCustomSiteHeadless(
-        feedEntry?.fullUrl,
-        feedEntry?.selector,
-        feedEntry?.alias || username,
-        feedEntry?.scrollSelector,
-        feedEntry?.scrollCount,
-        { usesLogin: Boolean(feedEntry?.usesLogin) }
-      );
-    } else {
-      profileData = await scrapeInstagramProfile(username);
-    }
+    profileData = await scrapeFeedByPlatform(scrapeTarget, 'Refresh');
   } catch (err) {
     if (platform === 'custom') {
       recordCustomFeedFailure(username, err);
@@ -2749,8 +2849,10 @@ async function refreshFeedCore(username, platform) {
     throw err;
   }
 
-  const storedFeed = store.get('feeds').find((f) => f.username === username && (f.platform || 'instagram') === platform);
-  const feedKey = (storedFeed?.feedKey || username).replace(/[^a-zA-Z0-9_-]/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '');
+  const storedFeed = (store.get('feeds') || []).find(
+    (f) => f.username === username && (f.platform || 'instagram') === platform
+  );
+  const feedKey = sanitizeFeedKey(storedFeed?.feedKey || username);
   profileData.feedKey = feedKey;
   profileData.alias = storedFeed?.alias;
   profileData.fullUrl = storedFeed?.fullUrl || storedFeed?.url;
@@ -2762,50 +2864,33 @@ async function refreshFeedCore(username, platform) {
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.focus();
 
   // Resolve any previous errors for this feed
-  resolveNotificationsBySubstring(`@${username}`);
+  resolveNotificationsForFeed(username);
   removeStaleNotificationsForFeed(username);
 
-  const realPostsRefresh = profileData.posts.filter(p => !p.timestampEstimated && p.timestamp);
-  const postsWithTsRefresh = realPostsRefresh.length > 0 ? realPostsRefresh : profileData.posts.filter(p => p.timestamp);
-  const latestPostDate = postsWithTsRefresh.length > 0
-    ? new Date(Math.max(...postsWithTsRefresh.map(p => new Date(p.timestamp).getTime()))).toISOString()
-    : null;
+  const latestPostDate = computeLatestPostDate(profileData.posts, null);
 
-  const feeds = store.get('feeds').map((f) => {
+  let updatedEntry = null;
+  const feeds = (store.get('feeds') || []).map((f) => {
     if (f.username === username && (f.platform || 'instagram') === platform) {
       const { needsTwitterAllRefresh: _clearedMigrationFlag, ...restFeed } = f;
-      return {
+      const next = {
         ...restFeed,
         lastChecked: new Date().toISOString(),
         postCount: genResultRef?.postCount ?? profileData.posts.length,
         latestPostDate: latestPostDate || f.latestPostDate || null,
-        ...(platform === 'custom'
-          ? {
-              loginError: false,
-              lastError: null,
-              loginPaused: false,
-              loginPausedAt: null,
-              loginLockedOut: false,
-              loggedIn: f.usesLogin
-                ? (profileData?.loginState === 'logged-in' ? true : (profileData?.loginState === 'logged-out' ? false : f.loggedIn))
-                : false,
-            }
-          : {}),
       };
+      if (platform === 'custom') {
+        applyCustomSuccessFields(next, profileData.loginState);
+      }
+      updatedEntry = next;
+      return next;
     }
     return f;
   });
   store.set('feeds', feeds);
 
-  if (platform === 'custom') {
-    recordCustomFeedSuccess(username, profileData.loginState);
-  }
-
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('feeds-updated');
-  }
-
-  return feeds.find((f) => f.username === username && (f.platform || 'instagram') === platform);
+  notifyFeedsUpdated();
+  return updatedEntry;
 }
 
 ipcMain.handle('refresh-feed', async (_e, username, platform) => {
@@ -2813,97 +2898,56 @@ ipcMain.handle('refresh-feed', async (_e, username, platform) => {
 });
 
 async function refreshAllCore() {
-  const feedsSnapshot = store.get('feeds');
+  const feedsSnapshot = store.get('feeds') || [];
   const results = [];
 
-  for (const feed of feedsSnapshot) {
-    if (isCustomFeedPaused(feed)) {
-      console.log(`[Refresh-all] Skipping @${feed.username} (custom feed login paused)`);
-      results.push({ username: feed.username, platform: feed.platform, success: false, error: 'Login paused' });
+  for (const snap of feedsSnapshot) {
+    const plat = snap.platform || 'instagram';
+    const liveFeed = (store.get('feeds') || []).find(
+      (f) => f.username === snap.username && (f.platform || 'instagram') === plat
+    );
+    if (!liveFeed) continue;
+    if (isCustomFeedPaused(liveFeed)) {
+      console.log(`[Refresh-all] Skipping @${liveFeed.username} (custom feed login paused)`);
+      results.push({ username: liveFeed.username, platform: liveFeed.platform, success: false, error: 'Login paused' });
       continue;
     }
     try {
-      const platform = feed.platform || 'instagram';
-      let profileData;
-      if (platform === 'twitter') {
-        profileData = await scrapeTwitterProfile(feed.username);
-      } else if (platform === 'facebook') {
-        profileData = await scrapeFacebookProfile(feed.username, feed.subTab, feed.fullUrl);
-      } else if (platform === 'linkedin') {
-        profileData = await scrapeLinkedInProfile(feed.username);
-      } else if (platform === 'txt') {
-        profileData = await scrapeTxtFile(feed.fullUrl || feed.url);
-      } else if (platform === 'reddit') {
-        profileData = await scrapeReddit(feed.fullUrl || feed.url);
-      } else if (platform === 'telegram') {
-        profileData = await scrapeTelegramChannel(feed, {
-          telegramLoggedIn: Boolean(store.get('telegramLoggedIn')),
-        });
-      } else if (platform === 'calendar') {
-        profileData = await scrapeCalendar(feed, { feedDir: getFeedDir() });
-      } else if (platform === 'custom') {
-        profileData = await scrapeCustomSiteHeadless(
-          feed.fullUrl,
-          feed.selector,
-          feed.alias || feed.username,
-          feed.scrollSelector,
-          feed.scrollCount,
-          { usesLogin: Boolean(feed.usesLogin) }
-        );
-      } else {
-        profileData = await scrapeInstagramProfile(feed.username);
-      }
-      const feedKey = (feed.feedKey || feed.username).replace(/[^a-zA-Z0-9_-]/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '');
+      const profileData = await scrapeFeedByPlatform(liveFeed, 'Refresh all');
+      const feedKey = sanitizeFeedKey(liveFeed.feedKey || liveFeed.username);
       profileData.feedKey = feedKey;
-      profileData.alias = feed.alias;
-      profileData.fullUrl = feed.fullUrl || feed.url;
-      profileData.directExternalLink = Boolean(feed.directExternalLink);
-      profileData.filterKeywords = feed.filterKeywords || [];
-      const genResultAll = await generateFeed(feedKey, profileData, store, platform);
+      profileData.alias = liveFeed.alias;
+      profileData.fullUrl = liveFeed.fullUrl || liveFeed.url;
+      profileData.directExternalLink = Boolean(liveFeed.directExternalLink);
+      profileData.filterKeywords = liveFeed.filterKeywords || [];
+      const genResultAll = await generateFeed(feedKey, profileData, store, plat);
 
-      // Re-read store and update only this entry to avoid overwriting concurrent additions
-      const currentFeeds = store.get('feeds');
-      const idx = currentFeeds.findIndex(f => f.username === feed.username && (f.platform || 'instagram') === platform);
+      // Re-read store and update only this entry in a single store write
+      const currentFeeds = store.get('feeds') || [];
+      const idx = currentFeeds.findIndex((f) => f.username === liveFeed.username && (f.platform || 'instagram') === plat);
       if (idx !== -1) {
         currentFeeds[idx].lastChecked = new Date().toISOString();
         currentFeeds[idx].postCount = genResultAll?.postCount ?? profileData.posts.length;
         delete currentFeeds[idx].needsTwitterAllRefresh;
-        if (platform === 'custom') {
-          currentFeeds[idx].loginError = false;
-          currentFeeds[idx].lastError = null;
-          currentFeeds[idx].loginPaused = false;
-          currentFeeds[idx].loginPausedAt = null;
-          currentFeeds[idx].loginLockedOut = false;
-          if (currentFeeds[idx].usesLogin) {
-            currentFeeds[idx].loggedIn = (profileData?.loginState === 'logged-in' ? true : (profileData?.loginState === 'logged-out' ? false : currentFeeds[idx].loggedIn));
-          }
+        currentFeeds[idx].latestPostDate = computeLatestPostDate(profileData.posts, currentFeeds[idx].latestPostDate || null);
+        if (plat === 'custom') {
+          applyCustomSuccessFields(currentFeeds[idx], profileData.loginState);
         }
-        const realPostsRA = profileData.posts.filter(p => !p.timestampEstimated && p.timestamp);
-        const postsWithTsRA = realPostsRA.length > 0 ? realPostsRA : profileData.posts.filter(p => p.timestamp);
-        currentFeeds[idx].latestPostDate = postsWithTsRA.length > 0
-          ? new Date(Math.max(...postsWithTsRA.map(p => new Date(p.timestamp).getTime()))).toISOString()
-          : currentFeeds[idx].latestPostDate || null;
         store.set('feeds', currentFeeds);
       }
-      if (platform === 'custom') {
-        recordCustomFeedSuccess(feed.username, profileData.loginState);
-      }
-      resolveNotificationsBySubstring(`@${feed.username}`);
-      removeStaleNotificationsForFeed(feed.username);
-      results.push({ username: feed.username, success: true });
+      resolveNotificationsForFeed(liveFeed.username);
+      removeStaleNotificationsForFeed(liveFeed.username);
+      results.push({ username: liveFeed.username, success: true });
     } catch (err) {
-      if ((feed.platform || 'instagram') === 'custom') {
-        recordCustomFeedFailure(feed.username, err);
+      if (plat === 'custom') {
+        recordCustomFeedFailure(liveFeed.username, err);
       }
-      results.push({ username: feed.username, success: false, error: err.message });
-      addNotification('error', `Refresh failed @${feed.username}: ${err.message}`);
+      results.push({ username: liveFeed.username, success: false, error: err.message });
+      addNotification('error', `Refresh failed @${liveFeed.username}: ${err.message}`);
     }
   }
 
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('feeds-updated');
-  }
-
+  notifyFeedsUpdated();
   return results;
 }
 
@@ -2911,50 +2955,35 @@ ipcMain.handle('refresh-all', async () => {
   return await refreshAllCore();
 });
 
-ipcMain.handle('toggle-reddit-direct-link', async (_e, username, platform = 'reddit') => {
-  const feeds = store.get('feeds');
-  const feed = feeds.find((f) => f.username === username && (f.platform || 'instagram') === platform);
-  if (!feed) throw new Error('Feed not found');
-  feed.directExternalLink = !feed.directExternalLink;
-  store.set('feeds', feeds);
-
-  try {
-    const profileData = await scrapeReddit(feed.fullUrl || feed.url);
-    const feedKey = (feed.feedKey || feed.username).replace(/[^a-zA-Z0-9_-]/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '');
-    profileData.feedKey = feedKey;
-    profileData.alias = feed.alias;
-    profileData.fullUrl = feed.fullUrl || feed.url;
-    profileData.directExternalLink = Boolean(feed.directExternalLink);
-    profileData.filterKeywords = feed.filterKeywords || [];
-    const genResultToggle = await generateFeed(feedKey, profileData, store, platform);
-    if (genResultToggle && typeof genResultToggle.postCount === 'number') {
-      feed.postCount = genResultToggle.postCount;
-      store.set('feeds', feeds);
-    }
-  } catch (err) {
-    console.error('Failed to regenerate feed on toggle direct link:', err);
-  }
-
-  return feed;
-});
-
 ipcMain.handle('get-server-port', () => {
-  return store.get('serverPort');
+  return store.get('serverPort') || 3845;
 });
 
-ipcMain.handle('open-external', (_e, url) => {
-  shell.openExternal(url);
+ipcMain.handle('open-external', async (_e, url) => {
+  if (typeof url !== 'string' || !/^https?:\/\//i.test(url.trim())) {
+    return false;
+  }
+  try {
+    await shell.openExternal(url.trim());
+    return true;
+  } catch (err) {
+    console.error('[open-external] Failed to open URL:', err.message);
+    return false;
+  }
 });
 
 ipcMain.handle('open-custom-login', (_e, url, username) => {
   return new Promise((resolve) => {
-    isCustomLoginWindowOpen = true;
-
-    const feeds = store.get('feeds');
+    const feeds = store.get('feeds') || [];
     const targetFeed = username
-      ? feeds.find(f => f.username === username && (f.platform || 'instagram') === 'custom')
-      : feeds.find(f => (f.platform || 'instagram') === 'custom' && (f.fullUrl === url || f.url === url));
-    const targetUrl = url || targetFeed?.fullUrl || targetFeed?.url;
+      ? feeds.find((f) => f.username === username && (f.platform || 'instagram') === 'custom')
+      : feeds.find((f) => (f.platform || 'instagram') === 'custom' && (f.fullUrl === url || f.url === url));
+    const targetUrl = String(url || targetFeed?.fullUrl || targetFeed?.url || '').trim();
+    if (!targetUrl) {
+      resolve({ success: false, error: 'Missing target URL' });
+      return;
+    }
+
     const siteLabel = targetFeed?.alias || targetFeed?.username || targetUrl || 'Custom Website';
     const domainParts = getDomainPartsFromUrl(targetUrl);
     const targetDomain = domainParts.baseDomain;
@@ -2962,12 +2991,28 @@ ipcMain.handle('open-custom-login', (_e, url, username) => {
     // Open base domain homepage so user can log in naturally without broken /login URLs
     let baseWebsiteUrl = targetUrl;
     try {
-      const u = new URL(targetUrl.startsWith('http') ? targetUrl : 'https://' + targetUrl);
+      const u = new URL(/^https?:\/\//i.test(targetUrl) ? targetUrl : 'https://' + targetUrl);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+        resolve({ success: false, error: 'Unsupported URL protocol' });
+        return;
+      }
       baseWebsiteUrl = u.origin;
     } catch (_) {
       baseWebsiteUrl = domainParts.origin || targetUrl;
     }
     const initialUrl = baseWebsiteUrl || targetUrl;
+    if (!/^https?:\/\//i.test(initialUrl)) {
+      resolve({ success: false, error: 'Unsupported URL protocol' });
+      return;
+    }
+
+    customLoginWindowCount += 1;
+    let releasedCount = false;
+    const releaseLoginCount = () => {
+      if (releasedCount) return;
+      releasedCount = true;
+      customLoginWindowCount = Math.max(0, customLoginWindowCount - 1);
+    };
 
     let loginWin = new BrowserWindow({
       width: 1100,
@@ -2982,27 +3027,33 @@ ipcMain.handle('open-custom-login', (_e, url, username) => {
         backgroundThrottling: false,
       },
     });
+    const loginWebContents = loginWin.webContents;
 
     loginWin.setMenuBarVisibility(false);
-    const realisticUA = getRealisticUserAgent();
-    loginWin.webContents.session.setUserAgent(realisticUA);
-    loginWin.webContents.setUserAgent(realisticUA);
+    loginWin.webContents.setUserAgent(getRealisticUserAgent());
 
-    // Allow OAuth/SSO popup windows (Google, Apple, GitHub, etc.)
-    loginWin.webContents.setWindowOpenHandler(() => ({
-      action: 'allow',
-      overrideBrowserWindowOptions: {
-        width: 600,
-        height: 720,
-        parent: loginWin,
-        webPreferences: {
-          contextIsolation: true,
-          nodeIntegration: false,
+    // Allow HTTPS OAuth/SSO popup windows (Google, Apple, GitHub, etc.)
+    loginWin.webContents.setWindowOpenHandler(({ url: popupUrl }) => {
+      if (!/^https?:\/\//i.test(popupUrl || '')) return { action: 'deny' };
+      return {
+        action: 'allow',
+        overrideBrowserWindowOptions: {
+          width: 600,
+          height: 720,
+          parent: loginWin && !loginWin.isDestroyed() ? loginWin : undefined,
+          webPreferences: {
+            contextIsolation: true,
+            nodeIntegration: false,
+          },
         },
-      },
-    }));
+      };
+    });
 
     let cfPollTimer = null;
+    let injectDebounceTimer = null;
+    let injectInFlight = false;
+    let injectPending = false;
+
     const cleanupCfPollTimer = () => {
       if (cfPollTimer) {
         clearInterval(cfPollTimer);
@@ -3010,142 +3061,187 @@ ipcMain.handle('open-custom-login', (_e, url, username) => {
       }
     };
 
-    const injectLoginHelperBar = async () => {
-      if (!loginWin || loginWin.isDestroyed()) {
-        cleanupCfPollTimer();
-        return;
-      }
-
-      // Check if current page is Cloudflare challenge (Turnstile / managed challenge)
-      const isCf = await isCloudflareChallenge(loginWin.webContents);
-      if (isCf) {
-        console.log('[Custom Login] Cloudflare challenge active — withholding toolbar injection to prevent challenge loop.');
-        try {
-          await loginWin.webContents.executeJavaScript(`(function() {
-            var existing = document.getElementById('__unsocial_relogin_bar');
-            if (existing) existing.remove();
-            if (document.body && document.body.style && document.body.style.marginTop === '44px') {
-              document.body.style.removeProperty('margin-top');
-            }
-          })()`).catch(() => {});
-        } catch (_) {}
-        try {
-          loginWin.setTitle(`Cloudflare Verification — ${siteLabel} (Complete check to continue)`);
-        } catch (_) {}
-
-        // Poll periodically while on challenge page so that as soon as the user completes Turnstile
-        // and Cloudflare redirects to the forum, the toolbar appears automatically.
-        if (!cfPollTimer) {
-          cfPollTimer = setInterval(async () => {
-            if (!loginWin || loginWin.isDestroyed()) {
-              cleanupCfPollTimer();
-              return;
-            }
-            const stillCf = await isCloudflareChallenge(loginWin.webContents);
-            if (!stillCf) {
-              cleanupCfPollTimer();
-              console.log('[Custom Login] Cloudflare challenge cleared! Injecting login helper bar.');
-              injectLoginHelperBar();
-            }
-          }, 1500);
-        }
-        return;
-      }
-
+    const cleanupTimers = () => {
       cleanupCfPollTimer();
-      try {
-        loginWin.setTitle(`Login — ${siteLabel}`);
-      } catch (_) {}
-
-      const currentUrl = loginWin.webContents.getURL() || targetUrl;
-      const cookies = await getSiteCookies(currentUrl);
-      const loginInfo = await detectLoginState(loginWin.webContents);
-
-      const isActuallyLoggedIn = loginInfo.state === 'logged-in' || cookies.isPhpBBLoggedIn;
-      const isLockedOut = Boolean(loginInfo.lockedOut);
-      const isGuest = cookies.isGuest || loginInfo.state === 'logged-out';
-
-      let statusHtml = '';
-      if (isActuallyLoggedIn) {
-        statusHtml = '<span id="__unsocial_relogin_status" style="background:rgba(52,211,153,0.18);color:#34d399;border:1px solid rgba(52,211,153,0.45);padding:3px 9px;border-radius:5px;font-weight:700;font-size:11px;white-space:nowrap;flex-shrink:0;">✅ LOGGED IN</span>';
-      } else if (isLockedOut) {
-        statusHtml = '<span id="__unsocial_relogin_status" style="background:rgba(239,68,68,0.22);color:#fca5a5;border:1px solid rgba(239,68,68,0.55);padding:3px 9px;border-radius:5px;font-weight:700;font-size:11px;white-space:nowrap;flex-shrink:0;" title="Website reports too many login attempts. Enter username, password AND solve the CAPTCHA image below to unlock.">⚠️ LOCKED OUT — SOLVE CAPTCHA</span>';
-      } else if (isGuest) {
-        statusHtml = '<span id="__unsocial_relogin_status" style="background:rgba(251,191,36,0.18);color:#fbbf24;border:1px solid rgba(251,191,36,0.45);padding:3px 9px;border-radius:5px;font-weight:600;font-size:11px;white-space:nowrap;flex-shrink:0;">🔓 NOT LOGGED IN</span>';
-      } else {
-        statusHtml = `<span id="__unsocial_relogin_status" style="background:rgba(148,163,184,0.15);color:#cbd5e1;border:1px solid rgba(148,163,184,0.3);padding:3px 9px;border-radius:5px;font-size:11px;white-space:nowrap;flex-shrink:0;">🍪 ${cookies.nonNoise.length} cookie${cookies.nonNoise.length === 1 ? '' : 's'}</span>`;
+      if (injectDebounceTimer) {
+        clearTimeout(injectDebounceTimer);
+        injectDebounceTimer = null;
       }
-
-      const js = `(function() {
-        var existing = document.getElementById('__unsocial_relogin_bar');
-        if (existing) existing.remove();
-        var bar = document.createElement('div');
-        bar.id = '__unsocial_relogin_bar';
-        bar.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:2147483647;background:linear-gradient(135deg,#1a1a2e 0%,#16213e 100%);color:#e8e8f0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;font-size:12px;padding:7px 12px;display:flex;align-items:center;gap:8px;box-shadow:0 4px 20px rgba(0,0,0,0.5);border-bottom:2px solid #7c5cfc;user-select:none;';
-        bar.innerHTML = \`
-          <span style="background:#7c5cfc;color:#fff;font-weight:700;font-size:11px;padding:3px 7px;border-radius:5px;letter-spacing:0.3px;flex-shrink:0;">CUSTOM LOGIN</span>
-          <button id="__unsocial_relogin_back" title="Back" style="background:rgba(255,255,255,0.08);color:#ccc;border:1px solid rgba(255,255,255,0.15);padding:4px 8px;border-radius:5px;cursor:pointer;font-size:12px;">←</button>
-          <button id="__unsocial_relogin_reload" title="Reload" style="background:rgba(255,255,255,0.08);color:#ccc;border:1px solid rgba(255,255,255,0.15);padding:4px 8px;border-radius:5px;cursor:pointer;font-size:12px;">↻</button>
-          <button id="__unsocial_relogin_goto_base" title="Navigate to website base domain homepage" style="background:rgba(99,102,241,0.2);color:#a5b4fc;border:1px solid rgba(99,102,241,0.45);padding:4px 9px;border-radius:5px;cursor:pointer;font-weight:600;font-size:11px;white-space:nowrap;flex-shrink:0;">🏠 Base Site</button>
-          \${${JSON.stringify(Boolean(targetUrl && targetUrl !== baseWebsiteUrl))} ? \`<button id="__unsocial_relogin_goto_feed" title="Navigate to feed content page" style="background:rgba(255,255,255,0.08);color:#e2e8f0;border:1px solid rgba(255,255,255,0.18);padding:4px 9px;border-radius:5px;cursor:pointer;font-size:11px;white-space:nowrap;flex-shrink:0;">📄 Feed Page</button>\` : ''}
-          <input id="__unsocial_relogin_url" type="text" value="\${location.href.replace(/"/g, '&quot;')}" style="flex:1;min-width:120px;background:rgba(0,0,0,0.35);color:#e8e8f0;border:1px solid rgba(255,255,255,0.16);border-radius:5px;padding:4px 8px;font-size:11px;outline:none;" />
-          ${statusHtml}
-          <button id="__unsocial_relogin_clear" title="Clear website session cookies (preserves Cloudflare) and reload base site" style="background:rgba(248,113,113,0.15);color:#fca5a5;border:1px solid rgba(248,113,113,0.35);padding:5px 9px;border-radius:5px;font-weight:600;font-size:11px;cursor:pointer;white-space:nowrap;flex-shrink:0;">🧹 Clear Cookies</button>
-          <button id="__unsocial_relogin_confirm" style="background:#10b981;color:#fff;border:none;padding:5px 12px;border-radius:5px;font-weight:700;font-size:11px;cursor:pointer;white-space:nowrap;flex-shrink:0;" title="Click once you have logged in to save cookies, mark feed as logged in, and refresh">✓ Confirm Logged In & Refresh</button>
-          <button id="__unsocial_relogin_close" style="background:rgba(255,255,255,0.08);color:#bbb;border:1px solid rgba(255,255,255,0.18);padding:5px 10px;border-radius:5px;font-size:11px;cursor:pointer;white-space:nowrap;flex-shrink:0;" title="Close window without changing login status">✕ Close</button>
-        \`;
-        document.documentElement.appendChild(bar);
-        document.body.style.setProperty('margin-top', '44px', 'important');
-
-        document.getElementById('__unsocial_relogin_back').addEventListener('click', () => history.back());
-        document.getElementById('__unsocial_relogin_reload').addEventListener('click', () => location.reload());
-        document.getElementById('__unsocial_relogin_goto_base').addEventListener('click', () => { location.href = ${JSON.stringify(baseWebsiteUrl || '')}; });
-        var btnFeed = document.getElementById('__unsocial_relogin_goto_feed');
-        if (btnFeed) btnFeed.addEventListener('click', () => { location.href = ${JSON.stringify(targetUrl || '')}; });
-        var urlInput = document.getElementById('__unsocial_relogin_url');
-        urlInput.addEventListener('keydown', (e) => {
-          if (e.key === 'Enter' && urlInput.value.trim()) {
-            var v = urlInput.value.trim();
-            if (!/^https?:\\/\\//i.test(v)) v = 'https://' + v;
-            location.href = v;
-          }
-        });
-        document.getElementById('__unsocial_relogin_clear').addEventListener('click', () => {
-          var btn = document.getElementById('__unsocial_relogin_clear');
-          btn.textContent = 'Clearing...';
-          btn.disabled = true;
-          window.unsocial.send('custom-relogin-clear');
-        });
-        document.getElementById('__unsocial_relogin_confirm').addEventListener('click', () => {
-          var btn = document.getElementById('__unsocial_relogin_confirm');
-          btn.textContent = 'Saving…';
-          btn.disabled = true;
-          window.unsocial.send('custom-relogin-confirm');
-        });
-        document.getElementById('__unsocial_relogin_close').addEventListener('click', () => {
-          window.unsocial.send('custom-relogin-close');
-        });
-      })();`;
-
-      loginWin.webContents.executeJavaScript(js).catch(() => {});
     };
 
-    loginWin.webContents.on('did-finish-load', injectLoginHelperBar);
-    loginWin.webContents.on('did-navigate', injectLoginHelperBar);
-    loginWin.webContents.on('did-navigate-in-page', injectLoginHelperBar);
+    const injectLoginHelperBar = async () => {
+      if (!loginWin || loginWin.isDestroyed()) {
+        cleanupTimers();
+        return;
+      }
+      if (injectInFlight) {
+        injectPending = true;
+        return;
+      }
+      injectInFlight = true;
+      try {
+        // Check if current page is Cloudflare challenge (Turnstile / managed challenge)
+        const isCf = await isCloudflareChallenge(loginWin.webContents);
+        if (!loginWin || loginWin.isDestroyed()) return;
+
+        if (isCf) {
+          console.log('[Custom Login] Cloudflare challenge active — withholding toolbar injection to prevent challenge loop.');
+          try {
+            await loginWin.webContents.executeJavaScript(`(function() {
+              var existing = document.getElementById('__unsocial_relogin_bar');
+              if (existing) existing.remove();
+              if (document.body && document.body.style && document.body.style.marginTop === '44px') {
+                document.body.style.removeProperty('margin-top');
+              }
+            })()`).catch(() => {});
+          } catch (_) {}
+          if (loginWin && !loginWin.isDestroyed()) {
+            try {
+              loginWin.setTitle(`Cloudflare Verification — ${siteLabel} (Complete check to continue)`);
+            } catch (_) {}
+          }
+
+          if (!cfPollTimer) {
+            cfPollTimer = setInterval(async () => {
+              if (!loginWin || loginWin.isDestroyed()) {
+                cleanupCfPollTimer();
+                return;
+              }
+              const stillCf = await isCloudflareChallenge(loginWin.webContents);
+              if (!stillCf) {
+                cleanupCfPollTimer();
+                console.log('[Custom Login] Cloudflare challenge cleared! Injecting login helper bar.');
+                scheduleInjectBar();
+              }
+            }, 1500);
+          }
+          return;
+        }
+
+        cleanupCfPollTimer();
+        try {
+          loginWin.setTitle(`Login — ${siteLabel}`);
+        } catch (_) {}
+
+        const currentUrl = loginWin.webContents.getURL() || targetUrl;
+        const cookies = await getSiteCookies(currentUrl);
+        if (!loginWin || loginWin.isDestroyed()) return;
+        const loginInfo = await detectLoginState(loginWin.webContents);
+        if (!loginWin || loginWin.isDestroyed()) return;
+
+        const isActuallyLoggedIn = loginInfo.state === 'logged-in' || cookies.isPhpBBLoggedIn;
+        const isLockedOut = Boolean(loginInfo.lockedOut);
+        const isGuest = cookies.isGuest || loginInfo.state === 'logged-out';
+
+        let statusHtml = '';
+        if (isActuallyLoggedIn) {
+          statusHtml = '<span id="__unsocial_relogin_status" style="background:rgba(52,211,153,0.18);color:#34d399;border:1px solid rgba(52,211,153,0.45);padding:3px 9px;border-radius:5px;font-weight:700;font-size:11px;white-space:nowrap;flex-shrink:0;">✅ LOGGED IN</span>';
+        } else if (isLockedOut) {
+          statusHtml = '<span id="__unsocial_relogin_status" style="background:rgba(239,68,68,0.22);color:#fca5a5;border:1px solid rgba(239,68,68,0.55);padding:3px 9px;border-radius:5px;font-weight:700;font-size:11px;white-space:nowrap;flex-shrink:0;" title="Website reports too many login attempts. Enter username, password AND solve the CAPTCHA image below to unlock.">⚠️ LOCKED OUT — SOLVE CAPTCHA</span>';
+        } else if (isGuest) {
+          statusHtml = '<span id="__unsocial_relogin_status" style="background:rgba(251,191,36,0.18);color:#fbbf24;border:1px solid rgba(251,191,36,0.45);padding:3px 9px;border-radius:5px;font-weight:600;font-size:11px;white-space:nowrap;flex-shrink:0;">🔓 NOT LOGGED IN</span>';
+        } else {
+          statusHtml = `<span id="__unsocial_relogin_status" style="background:rgba(148,163,184,0.15);color:#cbd5e1;border:1px solid rgba(148,163,184,0.3);padding:3px 9px;border-radius:5px;font-size:11px;white-space:nowrap;flex-shrink:0;">🍪 ${cookies.nonNoise.length} cookie${cookies.nonNoise.length === 1 ? '' : 's'}</span>`;
+        }
+
+        const hasFeedPageBtn = Boolean(targetUrl && targetUrl !== baseWebsiteUrl);
+        const js = `(function() {
+          if (!document.documentElement) return;
+          var existing = document.getElementById('__unsocial_relogin_bar');
+          if (existing) existing.remove();
+          var bar = document.createElement('div');
+          bar.id = '__unsocial_relogin_bar';
+          bar.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:2147483647;background:linear-gradient(135deg,#1a1a2e 0%,#16213e 100%);color:#e8e8f0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;font-size:12px;padding:7px 12px;display:flex;align-items:center;gap:8px;box-shadow:0 4px 20px rgba(0,0,0,0.5);border-bottom:2px solid #7c5cfc;user-select:none;';
+          bar.innerHTML =
+            '<span style="background:#7c5cfc;color:#fff;font-weight:700;font-size:11px;padding:3px 7px;border-radius:5px;letter-spacing:0.3px;flex-shrink:0;">CUSTOM LOGIN</span>' +
+            '<button id="__unsocial_relogin_back" title="Back" style="background:rgba(255,255,255,0.08);color:#ccc;border:1px solid rgba(255,255,255,0.15);padding:4px 8px;border-radius:5px;cursor:pointer;font-size:12px;">←</button>' +
+            '<button id="__unsocial_relogin_reload" title="Reload" style="background:rgba(255,255,255,0.08);color:#ccc;border:1px solid rgba(255,255,255,0.15);padding:4px 8px;border-radius:5px;cursor:pointer;font-size:12px;">↻</button>' +
+            '<button id="__unsocial_relogin_goto_base" title="Navigate to website base domain homepage" style="background:rgba(99,102,241,0.2);color:#a5b4fc;border:1px solid rgba(99,102,241,0.45);padding:4px 9px;border-radius:5px;cursor:pointer;font-weight:600;font-size:11px;white-space:nowrap;flex-shrink:0;">🏠 Base Site</button>' +
+            (${JSON.stringify(hasFeedPageBtn)} ? '<button id="__unsocial_relogin_goto_feed" title="Navigate to feed content page" style="background:rgba(255,255,255,0.08);color:#e2e8f0;border:1px solid rgba(255,255,255,0.18);padding:4px 9px;border-radius:5px;cursor:pointer;font-size:11px;white-space:nowrap;flex-shrink:0;">📄 Feed Page</button>' : '') +
+            '<input id="__unsocial_relogin_url" type="text" style="flex:1;min-width:120px;background:rgba(0,0,0,0.35);color:#e8e8f0;border:1px solid rgba(255,255,255,0.16);border-radius:5px;padding:4px 8px;font-size:11px;outline:none;" />' +
+            ${JSON.stringify(statusHtml)} +
+            '<button id="__unsocial_relogin_clear" title="Clear website session cookies (preserves Cloudflare) and reload base site" style="background:rgba(248,113,113,0.15);color:#fca5a5;border:1px solid rgba(248,113,113,0.35);padding:5px 9px;border-radius:5px;font-weight:600;font-size:11px;cursor:pointer;white-space:nowrap;flex-shrink:0;">🧹 Clear Cookies</button>' +
+            '<button id="__unsocial_relogin_confirm" style="background:#10b981;color:#fff;border:none;padding:5px 12px;border-radius:5px;font-weight:700;font-size:11px;cursor:pointer;white-space:nowrap;flex-shrink:0;" title="Click once you have logged in to save cookies, mark feed as logged in, and refresh">✓ Confirm Logged In &amp; Refresh</button>' +
+            '<button id="__unsocial_relogin_close" style="background:rgba(255,255,255,0.08);color:#bbb;border:1px solid rgba(255,255,255,0.18);padding:5px 10px;border-radius:5px;font-size:11px;cursor:pointer;white-space:nowrap;flex-shrink:0;" title="Close window without changing login status">✕ Close</button>';
+          document.documentElement.appendChild(bar);
+          if (document.body && document.body.style) {
+            document.body.style.setProperty('margin-top', '44px', 'important');
+          }
+
+          var urlInput = document.getElementById('__unsocial_relogin_url');
+          if (urlInput) {
+            urlInput.value = location.href;
+            urlInput.addEventListener('keydown', function(e) {
+              if (e.key === 'Enter' && urlInput.value.trim()) {
+                var v = urlInput.value.trim();
+                if (!/^https?:\\/\\//i.test(v)) v = 'https://' + v;
+                location.href = v;
+              }
+            });
+          }
+          var backBtn = document.getElementById('__unsocial_relogin_back');
+          if (backBtn) backBtn.addEventListener('click', function() { history.back(); });
+          var reloadBtn = document.getElementById('__unsocial_relogin_reload');
+          if (reloadBtn) reloadBtn.addEventListener('click', function() { location.reload(); });
+          var baseBtn = document.getElementById('__unsocial_relogin_goto_base');
+          if (baseBtn) baseBtn.addEventListener('click', function() { location.href = ${JSON.stringify(baseWebsiteUrl || '')}; });
+          var btnFeed = document.getElementById('__unsocial_relogin_goto_feed');
+          if (btnFeed) btnFeed.addEventListener('click', function() { location.href = ${JSON.stringify(targetUrl || '')}; });
+          var clearBtn = document.getElementById('__unsocial_relogin_clear');
+          if (clearBtn) clearBtn.addEventListener('click', function() {
+            clearBtn.textContent = 'Clearing...';
+            clearBtn.disabled = true;
+            window.unsocial.send('custom-relogin-clear');
+          });
+          var confirmBtn = document.getElementById('__unsocial_relogin_confirm');
+          if (confirmBtn) confirmBtn.addEventListener('click', function() {
+            confirmBtn.textContent = 'Saving…';
+            confirmBtn.disabled = true;
+            window.unsocial.send('custom-relogin-confirm');
+          });
+          var closeBtn = document.getElementById('__unsocial_relogin_close');
+          if (closeBtn) closeBtn.addEventListener('click', function() {
+            window.unsocial.send('custom-relogin-close');
+          });
+        })();`;
+
+        if (loginWin && !loginWin.isDestroyed()) {
+          loginWin.webContents.executeJavaScript(js).catch(() => {});
+        }
+      } catch (_) {
+      } finally {
+        injectInFlight = false;
+        if (injectPending && loginWin && !loginWin.isDestroyed()) {
+          injectPending = false;
+          scheduleInjectBar();
+        }
+      }
+    };
+
+    const scheduleInjectBar = () => {
+      if (injectDebounceTimer) clearTimeout(injectDebounceTimer);
+      injectDebounceTimer = setTimeout(() => {
+        injectDebounceTimer = null;
+        injectLoginHelperBar();
+      }, 120);
+    };
+
+    loginWin.webContents.on('did-finish-load', scheduleInjectBar);
+    loginWin.webContents.on('did-navigate', scheduleInjectBar);
+    loginWin.webContents.on('did-navigate-in-page', scheduleInjectBar);
     loginWin.webContents.on('page-title-updated', (_event, title) => {
       const t = (title || '').toLowerCase();
       if (!t.includes('just a moment') && !t.includes('attention required! | cloudflare')) {
-        injectLoginHelperBar();
+        scheduleInjectBar();
       }
     });
 
     let finalized = false;
-    const finalizeLogin = async (isLoggedIn, shouldRefresh = true) => {
+    const finalizeLogin = async (isLoggedIn, shouldRefresh = true, skipStateChange = false) => {
       if (finalized) return;
       finalized = true;
-      cleanupCfPollTimer();
-      isCustomLoginWindowOpen = false;
+      cleanupTimers();
+      releaseLoginCount();
       ipcMain.removeListener('custom-wizard-msg', onReloginMsg);
 
       try {
@@ -3155,15 +3251,17 @@ ipcMain.handle('open-custom-login', (_e, url, username) => {
       const { nonNoise, authLike } = await getSiteCookies(targetUrl);
       const authCookieNames = (authLike.length > 0 ? authLike : nonNoise).map((c) => c.name);
 
-      if (isLoggedIn) {
-        markCustomDomainLoggedIn(targetDomain, targetFeed?.username, authCookieNames);
-      } else if (targetFeed?.username) {
-        recordCustomFeedFailure(targetFeed.username, new Error('Login not completed — session remains logged out.'));
+      if (!skipStateChange) {
+        if (isLoggedIn) {
+          markCustomDomainLoggedIn(targetDomain, targetFeed?.username, authCookieNames);
+        } else if (targetFeed?.username) {
+          recordCustomFeedFailure(targetFeed.username, new Error('Login not completed — session remains logged out.'));
+        }
       }
 
       let refreshed = false;
       let refreshError = null;
-      if (shouldRefresh && isLoggedIn && targetFeed?.username) {
+      if (!skipStateChange && shouldRefresh && isLoggedIn && targetFeed?.username) {
         try {
           await refreshFeedCore(targetFeed.username, 'custom');
           refreshed = true;
@@ -3175,38 +3273,43 @@ ipcMain.handle('open-custom-login', (_e, url, username) => {
       resolve({
         success: true,
         usesLogin: true,
-        loggedIn: isLoggedIn && !refreshError,
+        loggedIn: skipStateChange ? Boolean(targetFeed?.loggedIn) : (isLoggedIn && !refreshError),
         refreshed,
         refreshError,
         cookieCount: nonNoise.length,
       });
     };
 
-    const onReloginMsg = async (_event, channel) => {
-      if (!loginWin || loginWin.isDestroyed()) return;
-      if (channel === 'custom-relogin-clear') {
-        const currentUrl = loginWin.webContents.getURL() || targetUrl;
-        await clearSiteCookiesAndStorage(currentUrl, true);
-        if (targetUrl && targetUrl !== currentUrl) {
-          await clearSiteCookiesAndStorage(targetUrl, true);
+    const onReloginMsg = async (event, channel) => {
+      try {
+        if (!loginWin || loginWin.isDestroyed()) return;
+        if (event.sender !== loginWebContents) return;
+        if (channel === 'custom-relogin-clear') {
+          const currentUrl = loginWin.webContents.getURL() || targetUrl;
+          await clearSiteCookiesAndStorage(currentUrl, true);
+          if (targetUrl && targetUrl !== currentUrl) {
+            await clearSiteCookiesAndStorage(targetUrl, true);
+          }
+          if (loginWin && !loginWin.isDestroyed()) {
+            loginWin.loadURL(baseWebsiteUrl || initialUrl).catch(() => {});
+          }
+        } else if (channel === 'custom-relogin-confirm') {
+          const winToClose = loginWin;
+          loginWin = null;
+          if (winToClose && !winToClose.isDestroyed()) {
+            winToClose.close();
+          }
+          await finalizeLogin(true, true, false);
+        } else if (channel === 'custom-relogin-close') {
+          const winToClose = loginWin;
+          loginWin = null;
+          if (winToClose && !winToClose.isDestroyed()) {
+            winToClose.close();
+          }
+          await finalizeLogin(Boolean(targetFeed?.loggedIn), false, true);
         }
-        loginWin.loadURL(baseWebsiteUrl || initialUrl);
-      } else if (channel === 'custom-relogin-confirm') {
-        const winToClose = loginWin;
-        loginWin = null;
-        if (winToClose && !winToClose.isDestroyed()) {
-          winToClose.close();
-        }
-        await finalizeLogin(true, true);
-      } else if (channel === 'custom-relogin-close') {
-        const winToClose = loginWin;
-        loginWin = null;
-        if (winToClose && !winToClose.isDestroyed()) {
-          winToClose.close();
-        }
-        const cookies = await getSiteCookies(targetUrl);
-        const isLogged = (cookies.authLike.length > 0 && !cookies.isGuest) || Boolean(targetFeed?.loggedIn);
-        await finalizeLogin(isLogged, isLogged);
+      } catch (err) {
+        console.error('[Custom Login] IPC handler error:', err.message);
       }
     };
 
@@ -3217,29 +3320,38 @@ ipcMain.handle('open-custom-login', (_e, url, username) => {
     });
 
     loginWin.on('closed', async () => {
-      cleanupCfPollTimer();
-      loginWin = null;
-      isCustomLoginWindowOpen = false;
-      if (finalized) return;
-      const cookies = await getSiteCookies(targetUrl);
-      const isPhpBB = isPhpBBSite(cookies.all, targetDomain);
-      const isLogged = isPhpBB
-        ? Boolean(cookies.isPhpBBLoggedIn)
-        : ((cookies.authLike.length > 0 || (cookies.nonNoise.length > 0 && targetFeed?.loggedIn)) && !cookies.isGuest);
-      finalizeLogin(isLogged, isLogged);
+      try {
+        cleanupTimers();
+        loginWin = null;
+        releaseLoginCount();
+        if (finalized) return;
+        const cookies = await getSiteCookies(targetUrl);
+        const isPhpBB = isPhpBBSite(cookies.all, targetDomain);
+        const isLogged = isPhpBB
+          ? Boolean(cookies.isPhpBBLoggedIn)
+          : ((cookies.authLike.length > 0 || (cookies.nonNoise.length > 0 && targetFeed?.loggedIn)) && !cookies.isGuest);
+        await finalizeLogin(isLogged, isLogged, false);
+      } catch (err) {
+        console.error('[Custom Login] Closed handler error:', err.message);
+        if (!finalized) {
+          finalized = true;
+          ipcMain.removeListener('custom-wizard-msg', onReloginMsg);
+          resolve({ success: false, error: err.message });
+        }
+      }
     });
   });
 });
 
 async function confirmCustomLoginCore(username) {
-  const feeds = store.get('feeds');
-  const targetFeed = feeds.find(f => f.username === username && (f.platform || 'instagram') === 'custom');
+  const feeds = store.get('feeds') || [];
+  const targetFeed = feeds.find((f) => f.username === username && (f.platform || 'instagram') === 'custom');
   if (!targetFeed) throw new Error('Custom feed not found');
 
   const targetUrl = targetFeed.fullUrl || targetFeed.url;
   const targetDomain = getFeedBaseDomain(targetFeed);
   const { nonNoise, authLike } = await getSiteCookies(targetUrl);
-  const authCookieNames = (authLike.length > 0 ? authLike : nonNoise).map(c => c.name);
+  const authCookieNames = (authLike.length > 0 ? authLike : nonNoise).map((c) => c.name);
 
   markCustomDomainLoggedIn(targetDomain, username, authCookieNames);
 
@@ -3255,7 +3367,7 @@ async function confirmCustomLoginCore(username) {
   return {
     success: true,
     usesLogin: true,
-    loggedIn: true,
+    loggedIn: !refreshError,
     refreshed,
     refreshError,
     cookieCount: nonNoise.length,
@@ -3267,59 +3379,75 @@ ipcMain.handle('confirm-custom-login', async (_e, username) => {
 });
 
 ipcMain.handle('toggle-custom-login', async (_e, username, usesLogin) => {
-  const feeds = store.get('feeds');
-  const idx = feeds.findIndex(f => f.username === username && (f.platform || 'instagram') === 'custom');
+  const initialFeeds = store.get('feeds') || [];
+  const initialFeed = initialFeeds.find((f) => f.username === username && (f.platform || 'instagram') === 'custom');
+  if (!initialFeed) throw new Error('Custom feed not found');
+
+  const nextUsesLogin = usesLogin !== undefined ? Boolean(usesLogin) : !initialFeed.usesLogin;
+  let cookieState = null;
+  if (nextUsesLogin) {
+    cookieState = await getSiteCookies(initialFeed.fullUrl || initialFeed.url);
+  }
+
+  // Re-read latest store after async cookie query so concurrent updates aren't clobbered
+  const feeds = store.get('feeds') || [];
+  const idx = feeds.findIndex((f) => f.username === username && (f.platform || 'instagram') === 'custom');
   if (idx === -1) throw new Error('Custom feed not found');
 
-  const nextUsesLogin = usesLogin !== undefined ? Boolean(usesLogin) : !feeds[idx].usesLogin;
   feeds[idx].usesLogin = nextUsesLogin;
-
-  if (nextUsesLogin) {
-    const { nonNoise, authLike } = await getSiteCookies(feeds[idx].fullUrl || feeds[idx].url);
+  if (nextUsesLogin && cookieState) {
+    const { nonNoise, authLike } = cookieState;
     feeds[idx].loggedIn = (nonNoise.length > 0 || authLike.length > 0) && !feeds[idx].loginError;
     if (authLike.length > 0 || nonNoise.length > 0) {
-      feeds[idx].authCookieNames = (authLike.length > 0 ? authLike : nonNoise).map(c => c.name);
+      feeds[idx].authCookieNames = (authLike.length > 0 ? authLike : nonNoise).map((c) => c.name);
     }
-  } else {
+  } else if (!nextUsesLogin) {
     feeds[idx].loggedIn = false;
     feeds[idx].loginError = false;
-    resolveNotificationsBySubstring(`(@${username})`);
+    feeds[idx].loginPaused = false;
+    feeds[idx].loginPausedAt = null;
+    feeds[idx].loginLockedOut = false;
+    feeds[idx].lastError = null;
+    resolveNotificationsForFeed(username);
   }
 
   store.set('feeds', feeds);
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('feeds-updated');
-  }
+  notifyFeedsUpdated();
   return feeds[idx];
 });
 
 ipcMain.handle('logout-custom-feed', async (_e, username) => {
-  const feeds = store.get('feeds');
-  const idx = feeds.findIndex(f => f.username === username && (f.platform || 'instagram') === 'custom');
-  if (idx === -1) throw new Error('Custom feed not found');
+  const initialFeeds = store.get('feeds') || [];
+  const initialFeed = initialFeeds.find((f) => f.username === username && (f.platform || 'instagram') === 'custom');
+  if (!initialFeed) throw new Error('Custom feed not found');
 
-  const targetUrl = feeds[idx].fullUrl || feeds[idx].url;
-  const targetDomain = getDomainPartsFromUrl(targetUrl)?.baseDomain;
+  const targetUrl = initialFeed.fullUrl || initialFeed.url;
+  const targetDomain = getFeedBaseDomain(initialFeed);
   await clearSiteCookiesAndStorage(targetUrl);
 
+  const feeds = store.get('feeds') || [];
+  let resultFeed = initialFeed;
   for (let i = 0; i < feeds.length; i++) {
     if ((feeds[i].platform || 'instagram') !== 'custom') continue;
-    const fDomain = getDomainPartsFromUrl(feeds[i].fullUrl || feeds[i].url)?.baseDomain;
+    const fDomain = getFeedBaseDomain(feeds[i]);
     if (feeds[i].username === username || (targetDomain && fDomain === targetDomain)) {
       feeds[i].loggedIn = false;
       feeds[i].authCookieNames = [];
+      if (feeds[i].username === username) resultFeed = feeds[i];
     }
   }
 
   store.set('feeds', feeds);
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('feeds-updated');
-  }
-  return feeds[idx];
+  notifyFeedsUpdated();
+  return resultFeed;
 });
 
 ipcMain.handle('export-opml', (_e, groups, tunnelDomain) => {
   try {
+    if (!groups || typeof groups !== 'object') {
+      return { success: false, error: 'Invalid export groups' };
+    }
+
     // Determine export directory: beside the exe for portable, or Downloads folder
     let exportDir = process.env.PORTABLE_EXECUTABLE_DIR;
     if (!exportDir) {
@@ -3335,42 +3463,52 @@ ipcMain.handle('export-opml', (_e, groups, tunnelDomain) => {
     }
 
     const feedTokenExport = store.get('feedToken');
-    const tokenSuffix = feedTokenExport ? `?token=${feedTokenExport}` : '';
+    const tokenSuffix = feedTokenExport ? `?token=${encodeURIComponent(feedTokenExport)}` : '';
+    const cleanDomain = typeof tunnelDomain === 'string' ? tunnelDomain.trim() : '';
+    const feedOrigin = cleanDomain ? `https://${cleanDomain}` : resolveFeedBaseUrl(store);
+    const platformUrlBase = {
+      'Instagram': 'https://www.instagram.com/',
+      'Twitter': 'https://x.com/',
+      'Facebook': 'https://www.facebook.com/',
+      'LinkedIn': 'https://www.linkedin.com/in/',
+      'Telegram': 'https://t.me/',
+      'Reddit': 'https://www.reddit.com/',
+      'Calendar': '',
+      'Text': '',
+      'Custom': '',
+    };
+
+    const resolvedExportDir = path.resolve(exportDir);
     let fileCount = 0;
 
     for (const [category, feeds] of Object.entries(groups)) {
-      const platformMap = { 'Instagram': 'instagram', 'Twitter': 'twitter', 'Facebook': 'facebook', 'LinkedIn': 'linkedin', 'Telegram': 'telegram', 'Reddit': 'reddit', 'Calendar': 'calendar', 'Text': 'txt', 'Custom': 'custom' };
-      const platformUrlBase = {
-        'Instagram': 'https://www.instagram.com/',
-        'Twitter': 'https://x.com/',
-        'Facebook': 'https://www.facebook.com/',
-        'LinkedIn': 'https://www.linkedin.com/in/',
-        'Telegram': 'https://t.me/',
-        'Reddit': 'https://www.reddit.com/',
-        'Calendar': '',
-        'Text': '',
-        'Custom': '',
-      };
+      if (!Array.isArray(feeds)) continue;
+      const safeFileBase = String(category || 'feeds')
+        .replace(/[^a-zA-Z0-9 _-]/g, '_')
+        .trim() || 'feeds';
+      const escapedCategory = escapeXml(category);
 
       let outlines = '';
       for (const feed of feeds) {
-        const feedKey = (feed.feedKey || feed.username).replace(/\//g, '-');
-        const xmlUrl = `https://${tunnelDomain}/feed/${feedKey}${tokenSuffix}`;
-        const isOrg = feed.username.startsWith('company/') || feed.username.startsWith('showcase/') || feed.username.startsWith('school/');
+        const uname = String(feed.username || '');
+        const feedKey = sanitizeFeedKey(feed.feedKey || uname);
+        const xmlUrl = `${feedOrigin}/feed/${encodeURIComponent(feedKey)}${tokenSuffix}`;
+        const isOrg = uname.startsWith('company/') || uname.startsWith('showcase/') || uname.startsWith('school/');
         const htmlUrl = (feed.platform === 'txt' || feed.platform === 'custom' || feed.platform === 'reddit' || feed.platform === 'telegram' || feed.platform === 'calendar')
-          ? (feed.siteUrl || feed.fullUrl || feed.url || `${platformUrlBase[category] || ''}${feed.username}`)
+          ? (feed.siteUrl || feed.fullUrl || feed.url || `${platformUrlBase[category] || ''}${uname}`)
           : feed.platform === 'twitter'
-            ? getTwitterProfileUrl(feed.username)
+            ? getTwitterProfileUrl(uname)
             : feed.platform === 'linkedin'
-              ? (isOrg ? `https://www.linkedin.com/${feed.username}/` : `https://www.linkedin.com/in/${feed.username}/`)
-              : `${platformUrlBase[category] || ''}${feed.username}/`;
-        const title = escapeXml(feed.alias || feed.username);
+              ? (isOrg ? `https://www.linkedin.com/${uname}/` : `https://www.linkedin.com/in/${uname}/`)
+              : `${platformUrlBase[category] || ''}${uname}/`;
+        const title = escapeXml(feed.alias || uname);
         outlines += `      <outline text="${title}" title="${title}" type="rss" xmlUrl="${escapeXml(xmlUrl)}" htmlUrl="${escapeXml(htmlUrl)}"/>\n`;
       }
 
-      const opml = `<?xml version="1.0" encoding="UTF-8"?>\n<opml version="1.0">\n  <head>\n    <title>${category} feeds from UnSocial</title>\n  </head>\n  <body>\n    <outline text="${category}" title="${category}">\n${outlines}    </outline>\n  </body>\n</opml>\n`;
+      const opml = `<?xml version="1.0" encoding="UTF-8"?>\n<opml version="1.0">\n  <head>\n    <title>${escapedCategory} feeds from UnSocial</title>\n  </head>\n  <body>\n    <outline text="${escapedCategory}" title="${escapedCategory}">\n${outlines}    </outline>\n  </body>\n</opml>\n`;
 
-      const filePath = path.join(exportDir, `${category}.xml`);
+      const filePath = path.resolve(resolvedExportDir, `${safeFileBase}.xml`);
+      if (!filePath.startsWith(resolvedExportDir + path.sep)) continue;
       fs.writeFileSync(filePath, opml, 'utf-8');
       fileCount++;
     }
@@ -3389,7 +3527,12 @@ ipcMain.handle('export-opml', (_e, groups, tunnelDomain) => {
 });
 
 function escapeXml(str) {
-  return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;');
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
 }
 
 // ── Tunnel IPC Handlers ────────────────────────────────────────────────────
@@ -3434,28 +3577,24 @@ ipcMain.handle('tunnel-get-settings', () => {
 });
 
 ipcMain.handle('tunnel-save-settings', (_e, settings) => {
-  if (settings.domain) store.set('tunnelDomain', settings.domain);
-  if (settings.tunnelName) store.set('tunnelName', settings.tunnelName);
-  if (typeof settings.autoStart === 'boolean') store.set('tunnelAutoStart', settings.autoStart);
+  if (!settings || typeof settings !== 'object') return false;
+  const updates = {};
+  if (typeof settings.domain === 'string') updates.tunnelDomain = settings.domain.trim();
+  if (typeof settings.tunnelName === 'string' && settings.tunnelName.trim()) {
+    updates.tunnelName = settings.tunnelName.trim();
+  }
+  if (typeof settings.autoStart === 'boolean') updates.tunnelAutoStart = settings.autoStart;
+  if (Object.keys(updates).length > 0) store.set(updates);
   return true;
-});
-
-ipcMain.handle('tunnel-get-provider', () => {
-  return {
-    provider: tunnel.getProviderId(store),
-    available: tunnel.getAvailableProviders(),
-  };
 });
 
 ipcMain.handle('tunnel-set-provider', async (_e, providerId) => {
   const result = await tunnel.setProvider(store, providerId);
   // Notify the renderer so it can re-read state for the new provider.
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('tunnel-status', {
-      status: 'stopped',
-      provider: result.provider,
-    });
-  }
+  sendToMain('tunnel-status', {
+    status: 'stopped',
+    provider: result.provider,
+  });
   return result;
 });
 
@@ -3527,14 +3666,18 @@ ipcMain.handle('get-remote-auth-settings', async () => {
 
 ipcMain.handle('set-remote-auth-settings', (_e, settings) => {
   if (settings && typeof settings === 'object') {
-    if (settings.username && typeof settings.username === 'string') {
-      store.set('remoteUsername', settings.username.trim());
+    const updates = {};
+    if (typeof settings.username === 'string' && settings.username.trim()) {
+      updates.remoteUsername = settings.username.trim();
     }
-    if (settings.password && typeof settings.password === 'string') {
-      store.set('remotePassword', settings.password.trim());
+    if (typeof settings.password === 'string' && settings.password.trim()) {
+      updates.remotePassword = settings.password.trim();
     }
     if (typeof settings.webUrl === 'string') {
-      store.set('remoteWebUrl', settings.webUrl.trim());
+      updates.remoteWebUrl = settings.webUrl.trim();
+    }
+    if (Object.keys(updates).length > 0) {
+      store.set(updates);
     }
   }
   return {
@@ -3545,7 +3688,7 @@ ipcMain.handle('set-remote-auth-settings', (_e, settings) => {
 });
 
 ipcMain.handle('generate-remote-password', () => {
-  const newPass = crypto.randomBytes(6).toString('hex');
+  const newPass = crypto.randomBytes(12).toString('hex');
   store.set('remotePassword', newPass);
   return newPass;
 });
@@ -3563,7 +3706,6 @@ ipcMain.handle('resolve-notification', (_e, id) => {
 
 ipcMain.handle('clear-notifications', () => {
   notificationLog.length = 0;
-  hasActiveErrors = false;
   recalcTrayIcon();
   sendNotificationsToRenderer();
   return [];
@@ -3572,23 +3714,25 @@ ipcMain.handle('clear-notifications', () => {
 // ── Helpers ────────────────────────────────────────────────────────────────
 
 function parseProfileInput(input) {
+  if (typeof input !== 'string') return null;
   input = input.trim().replace(/\/+$/, '');
+  if (!input) return null;
 
   // Facebook group URL: https://www.facebook.com/groups/groupname
   // Also handles sub-pages: /groups/groupname/events, /groups/groupname/discussion, etc.
   const fbGroupMatch = input.match(
-    /(?:https?:\/\/)?(?:www\.)?facebook\.com\/(groups\/[a-zA-Z0-9._-]+)(?:\/(events|discussion|members|about|media|buy_sell_discussion))?/
+    /^(?:https?:\/\/)?(?:(?:www|m|mobile)\.)?facebook\.com\/(groups\/[a-zA-Z0-9._-]+)(?:\/(events|discussion|members|about|media|buy_sell_discussion))?(?:[/?#].*)?$/i
   );
   if (fbGroupMatch) {
-    const groupPath = fbGroupMatch[1]; // e.g. "groups/CalgaryMetalSceneEvents"
-    const subTab = fbGroupMatch[2] || null; // e.g. "events" or null
+    const groupPath = fbGroupMatch[1]; // e.g. "groups/example-group"
+    const subTab = fbGroupMatch[2] ? fbGroupMatch[2].toLowerCase() : null;
     return { username: groupPath, platform: 'facebook', subTab };
   }
 
   // Facebook "My Events" page (bare /events with optional query params)
   //  e.g. https://www.facebook.com/events/?date_filter_option=ANY_DATE&...
   const fbMyEventsMatch = input.match(
-    /(?:https?:\/\/)?(?:www\.)?facebook\.com\/events\/?(?:\?.*)?$/
+    /^(?:https?:\/\/)?(?:(?:www|m|mobile)\.)?facebook\.com\/events\/?(?:\?.*)?$/i
   );
   if (fbMyEventsMatch) {
     const fullUrl = input.startsWith('http') ? input : 'https://www.facebook.com/events/';
@@ -3597,59 +3741,57 @@ function parseProfileInput(input) {
 
   // Facebook event URL: https://www.facebook.com/events/123456789
   const fbEventMatch = input.match(
-    /(?:https?:\/\/)?(?:www\.)?facebook\.com\/(events\/[a-zA-Z0-9._-]+)/
+    /^(?:https?:\/\/)?(?:(?:www|m|mobile)\.)?facebook\.com\/(events\/[a-zA-Z0-9._-]+)(?:[/?#].*)?$/i
   );
   if (fbEventMatch) return { username: fbEventMatch[1], platform: 'facebook' };
 
   // Facebook page URL: https://www.facebook.com/pagename
   const fbMatch = input.match(
-    /(?:https?:\/\/)?(?:www\.)?facebook\.com\/([a-zA-Z0-9._-]+)/
+    /^(?:https?:\/\/)?(?:(?:www|m|mobile)\.)?facebook\.com\/([a-zA-Z0-9._-]+)(?:[/?#].*)?$/i
   );
   if (fbMatch) {
     const page = fbMatch[1];
-    if (['login', 'groups', 'events', 'watch', 'marketplace', 'gaming', 'pages', 'profile.php'].includes(page)) return null;
+    if (['login', 'groups', 'events', 'watch', 'marketplace', 'gaming', 'pages', 'profile.php'].includes(page.toLowerCase())) return null;
     return { username: page, platform: 'facebook' };
   }
 
   // Twitter / X URL: https://x.com/username, https://x.com/username/all, or https://twitter.com/username
   const twitterMatch = input.match(
-    /(?:https?:\/\/)?(?:(?:www|mobile)\.)?(x|twitter)\.com\/([a-zA-Z0-9_]+)/i
+    /^(?:https?:\/\/)?(?:(?:www|mobile)\.)?(?:x|twitter)\.com\/([a-zA-Z0-9_]+)(?:[/?#].*)?$/i
   );
   if (twitterMatch) {
-    const user = twitterMatch[2];
+    const user = twitterMatch[1];
     if (['i', 'home', 'explore', 'search', 'settings', 'messages', 'compose', 'notifications', 'bookmarks', 'lists'].includes(user.toLowerCase())) return null;
     return { username: user, platform: 'twitter', fullUrl: getTwitterProfileUrl(user) };
   }
 
-  // LinkedIn profile URL: https://www.linkedin.com/in/username/ or company page
+  // LinkedIn profile URL: https://www.linkedin.com/in/username/
   const liProfileMatch = input.match(
-    /(?:https?:\/\/)?(?:www\.)?linkedin\.com\/in\/([a-zA-Z0-9._-]+)/
+    /^(?:https?:\/\/)?(?:www\.)?linkedin\.com\/in\/([a-zA-Z0-9._-]+)(?:[/?#].*)?$/i
   );
   if (liProfileMatch) return { username: liProfileMatch[1], platform: 'linkedin' };
 
   // LinkedIn company/showcase/school URL: https://www.linkedin.com/company/companyname/ or showcase/school
   const liOrgMatch = input.match(
-    /(?:https?:\/\/)?(?:www\.)?linkedin\.com\/((?:company|showcase|school)\/[a-zA-Z0-9._-]+)/
+    /^(?:https?:\/\/)?(?:www\.)?linkedin\.com\/((?:company|showcase|school)\/[a-zA-Z0-9._-]+)(?:[/?#].*)?$/i
   );
   if (liOrgMatch) return { username: liOrgMatch[1], platform: 'linkedin' };
 
   // Instagram URL: https://www.instagram.com/username/
   const igMatch = input.match(
-    /(?:https?:\/\/)?(?:www\.)?instagram\.com\/([a-zA-Z0-9._]+)/
+    /^(?:https?:\/\/)?(?:www\.)?instagram\.com\/([a-zA-Z0-9._]+)(?:[/?#].*)?$/i
   );
   if (igMatch) return { username: igMatch[1], platform: 'instagram' };
 
-  // .txt URL — any http(s) URL ending in .txt
-  const txtMatch = input.match(/^(https?:\/\/.+\.txt)$/i);
+  // .txt URL — any http(s) URL whose path ends in .txt (with optional query/hash)
+  const txtMatch = input.match(/^(https?:\/\/[^?#]+\.txt(?:[?#].*)?)$/i);
   if (txtMatch) {
     const fullUrl = txtMatch[1];
-    // Derive a short name from the URL path (e.g. "changelog" from changelog.txt)
     let fileName;
     try {
       const u = new URL(fullUrl);
       const pathParts = u.pathname.split('/').filter(Boolean);
       fileName = (pathParts.pop() || 'feed').replace(/\.txt$/i, '');
-      // Prefix with hostname for uniqueness
       const host = u.hostname.replace(/^www\./, '').replace(/\./g, '-');
       fileName = `${host}-${fileName}`;
     } catch (_) {
@@ -3699,12 +3841,11 @@ function parseRedditInput(input) {
   input = input.trim();
 
   // Strip .rss extension if present (e.g. .rss, top.rss, search.rss)
-  let clean = input.replace(/\.rss(?=[?#]|$)/i, '');
-  clean = clean.replace(/\/\.rss(?=[?#]|$)/i, '/');
+  const clean = input.replace(/\.rss(?=[?#]|$)/i, '');
 
-  // Match reddit URLs or shorthand r/ or u/
-  const isRedditDomain = /(?:https?:\/\/)?(?:[a-zA-Z0-9-]+\.)?reddit\.com/i.test(clean);
-  const isRedditShorthand = /^\/??(?:r|u|user)\/[a-zA-Z0-9_+]+/i.test(clean);
+  // Match anchored reddit URLs or shorthand r/ or u/
+  const isRedditDomain = /^(?:https?:\/\/)?(?:[a-zA-Z0-9-]+\.)?reddit\.com(?:\/|$)/i.test(clean);
+  const isRedditShorthand = /^\/?(?:r|u|user)\/[a-zA-Z0-9_+]+/i.test(clean);
 
   if (!isRedditDomain && !isRedditShorthand) return null;
 

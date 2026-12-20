@@ -438,13 +438,13 @@
               <div class="tunnel-settings-row">
                 <label class="tunnel-setting-label" for="remote-web-url-display">Web URL</label>
                 <div class="token-row" style="flex: 1;">
-                  <input type="text" id="remote-web-url-display" class="tunnel-setting-input" placeholder="https://peymans-mac-mini.tail981e6.ts.net/remote" autocomplete="off" />
+                  <input type="text" id="remote-web-url-display" class="tunnel-setting-input" placeholder="https://your-host.tailnet.ts.net/remote" autocomplete="off" />
                   <button type="button" class="btn btn-outline btn-sm" id="btn-reset-remote-web-url" title="Reset to auto-detected Tailscale URL">↺ Auto</button>
                   <button type="button" class="btn btn-outline btn-sm" id="btn-copy-remote-web-url" title="Copy Remote Web URL">📋</button>
                   <button type="button" class="btn btn-outline btn-sm" id="btn-open-remote-web-url" title="Open in Browser">↗</button>
                 </div>
               </div>
-              <p class="lan-feed-base-hint" style="margin-top: 2px; font-size: 11px;">Customize this URL to whatever you prefer (e.g. <code>https://peymans-mac-mini.tail981e6.ts.net/remote</code>). Click "Save Settings" below to save.</p>
+              <p class="lan-feed-base-hint" style="margin-top: 2px; font-size: 11px;">Customize this URL to whatever you prefer (e.g. <code>https://your-host.tailnet.ts.net/remote</code>). Click "Save Credentials" below to save.</p>
 
               <div class="tunnel-settings-row">
                 <label class="tunnel-setting-label" for="remote-username-input">Username</label>
@@ -612,7 +612,7 @@
               <label for="reddit-user-name">Reddit Username:</label>
               <div class="input-with-prefix">
                 <span class="input-prefix">u/</span>
-                <input type="text" id="reddit-user-name" class="reddit-input" placeholder="joaomgcd" autocomplete="off" />
+                <input type="text" id="reddit-user-name" class="reddit-input" placeholder="example_user" autocomplete="off" />
               </div>
             </div>
 
@@ -649,7 +649,7 @@
               <div class="reddit-preview-url" id="reddit-preview-url">https://www.reddit.com/r/technology/</div>
             </div>
 
-            <div id="reddit-modal-error" class="add-error" style="color:var(--danger, #ff4d4f); font-size: 13px; display:none;"></div>
+            <div id="reddit-modal-error" class="add-error" style="color:var(--error, #ff4d4f); font-size: 13px; display:none;"></div>
           </div>
 
           <div class="reddit-modal-actions">
@@ -695,7 +695,7 @@
                 type="text"
                 id="telegram-public-input"
                 class="reddit-input"
-                placeholder="t.me/hesam_tone or https://t.me/s/hesam_tone"
+                placeholder="t.me/example_channel or https://t.me/s/example_channel"
                 autocomplete="off"
               />
               <div class="reddit-input-hints">
@@ -746,7 +746,7 @@
               <input type="text" id="telegram-custom-alias" class="reddit-input" placeholder="Leave blank to use channel title" autocomplete="off" />
             </div>
 
-            <div id="telegram-modal-error" class="add-error" style="color:var(--danger, #ff4d4f); font-size: 13px; display:none;"></div>
+            <div id="telegram-modal-error" class="add-error" style="color:var(--error, #ff4d4f); font-size: 13px; display:none;"></div>
           </div>
 
           <div class="reddit-modal-actions">
@@ -841,7 +841,7 @@
               <div class="reddit-preview-url" id="calendar-preview-url"></div>
             </div>
 
-            <div id="calendar-modal-error" class="add-error" style="color:var(--danger, #ff4d4f); font-size: 13px; display:none;"></div>
+            <div id="calendar-modal-error" class="add-error" style="color:var(--error, #ff4d4f); font-size: 13px; display:none;"></div>
           </div>
 
           <div class="reddit-modal-actions">
@@ -899,7 +899,7 @@
             />
           </div>
 
-          <div id="reconfigure-modal-error" class="add-error" style="color:var(--danger, #ff4d4f); font-size: 13px; display:none;"></div>
+          <div id="reconfigure-modal-error" class="add-error" style="color:var(--error, #ff4d4f); font-size: 13px; display:none;"></div>
 
           <div class="reddit-modal-actions">
             <button type="button" class="btn btn-outline" id="btn-cancel-reconfigure-modal">Cancel</button>

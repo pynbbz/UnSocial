@@ -123,6 +123,16 @@
     return clean;
   }
 
+  async function parseJsonSafe(res) {
+    const text = await res.text();
+    if (!text) return {};
+    try {
+      return JSON.parse(text);
+    } catch {
+      return { error: res.ok ? 'Invalid server response' : `HTTP error ${res.status}` };
+    }
+  }
+
   async function api(endpoint, options = {}) {
     const headers = {
       'Content-Type': 'application/json',
@@ -145,7 +155,7 @@
       throw err;
     }
 
-    const data = await res.json();
+    const data = await parseJsonSafe(res);
     if (!res.ok) {
       throw new Error(data.error || `HTTP error ${res.status}`);
     }
@@ -228,7 +238,7 @@
         body: JSON.stringify({ username, password, rememberMe }),
       });
 
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok || !data.success) {
         throw new Error(data.error || 'Login failed');
       }
@@ -306,6 +316,36 @@
     renderEngines();
   }
 
+  function syncSelectionUI() {
+    renderSelectionSummary();
+
+    const groupMap = new Map(groups.map((g) => [g.id, g]));
+    groupsList.querySelectorAll('.se-item-card[data-group-id]').forEach((card) => {
+      const group = groupMap.get(card.dataset.groupId);
+      if (!group) return;
+      const state = getGroupCheckState(group);
+      card.classList.toggle('is-checked', state === 'all');
+      card.classList.toggle('is-partial', state === 'partial');
+      const cb = card.querySelector('.js-group-checkbox');
+      if (cb) {
+        cb.checked = state === 'all';
+        cb.indeterminate = state === 'partial';
+      }
+      card.querySelectorAll('.se-tag[data-engine-id]').forEach((tag) => {
+        tag.classList.toggle('is-active', selectedEngineIds.has(tag.dataset.engineId));
+      });
+    });
+
+    enginesList.querySelectorAll('.se-item-card[data-engine-id]').forEach((card) => {
+      const isChecked = selectedEngineIds.has(card.dataset.engineId);
+      card.classList.toggle('is-checked', isChecked);
+      const cb = card.querySelector('.js-engine-checkbox');
+      if (cb) {
+        cb.checked = isChecked;
+      }
+    });
+  }
+
   function renderSelectionSummary() {
     const count = selectedEngineIds.size;
     if (count > 0) {
@@ -350,13 +390,14 @@
     }
 
     const engineMap = new Map(engines.map((e) => [e.id, e]));
+    const groupMap = new Map(groups.map((g) => [g.id, g]));
     groupsList.innerHTML = groups.map((group) => {
       const state = getGroupCheckState(group);
       const memberEngines = (group.engineIds || []).map((id) => engineMap.get(id)).filter(Boolean);
       const cardClass = state === 'all' ? ' is-checked' : state === 'partial' ? ' is-partial' : '';
       const tagsHtml = memberEngines.length > 0
         ? `<div class="se-tags-row">${memberEngines.map((eng) =>
-            `<span class="se-tag${selectedEngineIds.has(eng.id) ? ' is-active' : ''}">${escapeHtml(eng.name)}</span>`
+            `<span class="se-tag${selectedEngineIds.has(eng.id) ? ' is-active' : ''}" data-engine-id="${escapeHtml(eng.id)}">${escapeHtml(eng.name)}</span>`
           ).join('')}</div>`
         : `<div class="se-item-sub">No engines assigned yet — click edit to add engines</div>`;
 
@@ -383,38 +424,39 @@
 
     // Apply indeterminate state & attach listeners
     groupsList.querySelectorAll('.js-group-checkbox').forEach((cb) => {
-      const group = groups.find((g) => g.id === cb.dataset.groupId);
+      const group = groupMap.get(cb.dataset.groupId);
       if (!group) return;
-      const state = getGroupCheckState(group);
-      cb.indeterminate = state === 'partial';
+      cb.indeterminate = getGroupCheckState(group) === 'partial';
 
       cb.addEventListener('change', () => {
         const ids = Array.isArray(group.engineIds) ? group.engineIds : [];
         if (ids.length === 0) {
           cb.checked = false;
+          cb.indeterminate = false;
           showToast(`Group "${group.name}" has no search engines assigned yet`);
           return;
         }
-        if (state === 'all') {
+        const currentState = getGroupCheckState(group);
+        if (currentState === 'all') {
           for (const id of ids) selectedEngineIds.delete(id);
         } else {
           for (const id of ids) selectedEngineIds.add(id);
         }
         persistSelection();
-        renderAll();
+        syncSelectionUI();
       });
     });
 
     groupsList.querySelectorAll('.js-edit-group').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const group = groups.find((g) => g.id === btn.dataset.groupId);
+        const group = groupMap.get(btn.dataset.groupId);
         if (group) openGroupModal(group);
       });
     });
 
     groupsList.querySelectorAll('.js-delete-group').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const group = groups.find((g) => g.id === btn.dataset.groupId);
+        const group = groupMap.get(btn.dataset.groupId);
         if (group) deleteGroup(group);
       });
     });
@@ -427,15 +469,28 @@
       enginesList.innerHTML = `
         <div class="se-empty-card">
           <div>No custom search engines yet. Add one with <strong>%s</strong> as the query placeholder:</div>
-          <code>https://ext.to/browse/?sort=age&amp;order=desc&amp;imdb_id=%s</code>
+          <code>https://en.wikipedia.org/w/index.php?search=%s</code>
         </div>
       `;
       return;
     }
 
+    const engineMap = new Map(engines.map((e) => [e.id, e]));
+    const groupsByEngineId = new Map();
+    for (const g of groups) {
+      for (const engId of (g.engineIds || [])) {
+        let list = groupsByEngineId.get(engId);
+        if (!list) {
+          list = [];
+          groupsByEngineId.set(engId, list);
+        }
+        list.push(g);
+      }
+    }
+
     enginesList.innerHTML = engines.map((engine) => {
       const isChecked = selectedEngineIds.has(engine.id);
-      const memberOfGroups = groups.filter((g) => (g.engineIds || []).includes(engine.id));
+      const memberOfGroups = groupsByEngineId.get(engine.id) || [];
       const highlightedUrl = escapeHtml(engine.urlTemplate).replace(
         /%s/g,
         '<span class="se-token-highlight">%s</span>'
@@ -476,20 +531,20 @@
           selectedEngineIds.delete(id);
         }
         persistSelection();
-        renderAll();
+        syncSelectionUI();
       });
     });
 
     enginesList.querySelectorAll('.js-edit-engine').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const engine = engines.find((e) => e.id === btn.dataset.engineId);
+        const engine = engineMap.get(btn.dataset.engineId);
         if (engine) openEngineModal(engine);
       });
     });
 
     enginesList.querySelectorAll('.js-delete-engine').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const engine = engines.find((e) => e.id === btn.dataset.engineId);
+        const engine = engineMap.get(btn.dataset.engineId);
         if (engine) deleteEngine(engine);
       });
     });
@@ -514,13 +569,13 @@
   btnSelectAll.addEventListener('click', () => {
     for (const eng of engines) selectedEngineIds.add(eng.id);
     persistSelection();
-    renderAll();
+    syncSelectionUI();
   });
 
   btnClearSelection.addEventListener('click', () => {
     selectedEngineIds.clear();
     persistSelection();
-    renderAll();
+    syncSelectionUI();
   });
 
   btnDismissPopupBanner.addEventListener('click', () => {
@@ -627,7 +682,7 @@
   function updateEngineUrlPreview() {
     const raw = engineUrlInput.value.trim();
     if (raw && raw.includes('%s')) {
-      const sample = searchQueryInput.value.trim() || 'tt0133093';
+      const sample = searchQueryInput.value.trim() || 'example query';
       engineUrlPreviewText.textContent = buildSearchUrl(raw, sample);
       engineUrlPreviewWrap.style.display = 'flex';
     } else {
