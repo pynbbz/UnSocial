@@ -15,6 +15,7 @@
     removeFromGroup: `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><line x1="8" y1="12" x2="16" y2="12"></line></svg>`,
     trash: `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>`,
     externalLink: `<svg class="se-direct-icon" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>`,
+    globe: `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><line x1="3" y1="12" x2="21" y2="12"></line><path d="M12 3a14 14 0 0 1 0 18 14 14 0 0 1 0-18Z"></path></svg>`,
   };
 
   // State
@@ -415,6 +416,62 @@
     );
   }
 
+  function getEngineFaviconUrls(urlTemplate) {
+    try {
+      const parsed = new URL(String(urlTemplate || '').replace(/%s/g, 'query'));
+      const hostname = parsed.hostname;
+      const origin = parsed.origin;
+      if (!hostname) return [];
+      const isPrivate =
+        hostname === 'localhost' ||
+        hostname.endsWith('.local') ||
+        /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[0-1])\.)/.test(hostname);
+      if (isPrivate) {
+        return [`${origin}/favicon.ico`];
+      }
+      return [
+        `https://www.google.com/s2/favicons?domain=${encodeURIComponent(hostname)}&sz=64`,
+        `https://icons.duckduckgo.com/ip3/${encodeURIComponent(hostname)}.ico`,
+        `${origin}/favicon.ico`,
+      ];
+    } catch {
+      return [];
+    }
+  }
+
+  function renderFaviconHtml(urlTemplate, small = false) {
+    const urls = getEngineFaviconUrls(urlTemplate);
+    const wrapClass = `se-favicon-wrap${small ? ' se-favicon-wrap-sm' : ''}${urls.length === 0 ? ' is-fallback' : ''}`;
+    if (urls.length === 0) {
+      return `<span class="${wrapClass}" aria-hidden="true"><span class="se-favicon-fallback">${ICONS.globe}</span></span>`;
+    }
+    const [primary, ...rest] = urls;
+    const fallbacksAttr = rest.length > 0 ? ` data-fallbacks="${escapeHtml(rest.join('|'))}"` : '';
+    return `
+      <span class="${wrapClass}" aria-hidden="true">
+        <img class="se-favicon-img" src="${escapeHtml(primary)}"${fallbacksAttr} alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" />
+        <span class="se-favicon-fallback">${ICONS.globe}</span>
+      </span>
+    `;
+  }
+
+  function bindFaviconFallbacks(container) {
+    container.querySelectorAll('img.se-favicon-img').forEach((img) => {
+      img.addEventListener('error', () => {
+        const raw = img.dataset.fallbacks || '';
+        const nextList = raw ? raw.split('|').filter(Boolean) : [];
+        if (nextList.length > 0) {
+          const nextUrl = nextList.shift();
+          img.dataset.fallbacks = nextList.join('|');
+          img.src = nextUrl;
+        } else {
+          const wrap = img.closest('.se-favicon-wrap');
+          if (wrap) wrap.classList.add('is-fallback');
+        }
+      });
+    });
+  }
+
   function renderEngineRowInsideGroup(engine, groupId) {
     const isChecked = selectedEngineIds.has(engine.id);
     const isDirect = !engine.urlTemplate.includes('%s');
@@ -427,6 +484,7 @@
         <label class="se-check-area">
           <input type="checkbox" class="se-native-checkbox js-engine-checkbox" data-engine-id="${escapeHtml(engine.id)}" ${isChecked ? 'checked' : ''} />
           <span class="se-checkmark se-checkmark-sm" aria-hidden="true"></span>
+          ${renderFaviconHtml(engine.urlTemplate, true)}
           <div class="se-item-body">
             <div class="se-item-title-row">
               <span class="se-item-name">${escapeHtml(engine.name)}</span>
@@ -524,15 +582,22 @@
       });
     });
 
-    // Collapsible group toggles
+    // Collapsible group toggles (expanding auto-selects all engines in the group)
     groupsList.querySelectorAll('.js-toggle-group').forEach((btn) => {
       btn.addEventListener('click', () => {
         const gid = btn.dataset.groupId;
         const card = btn.closest('.se-group-card');
-        if (!card) return;
+        const group = groupMap.get(gid);
+        if (!card || !group) return;
         const willExpand = !expandedGroupIds.has(gid);
         if (willExpand) {
           expandedGroupIds.add(gid);
+          const ids = Array.isArray(group.engineIds) ? group.engineIds : [];
+          if (ids.length > 0) {
+            for (const id of ids) selectedEngineIds.add(id);
+            persistSelection();
+            syncSelectionUI();
+          }
         } else {
           expandedGroupIds.delete(gid);
         }
@@ -557,8 +622,9 @@
       });
     });
 
-    // Nested engine checkboxes & actions inside expanded groups
+    // Nested engine checkboxes, actions & favicon fallbacks inside expanded groups
     bindEngineInteractions(groupsList, engineMap, groupMap);
+    bindFaviconFallbacks(groupsList);
   }
 
   function renderUngrouped() {
@@ -603,6 +669,7 @@
             <label class="se-check-area">
               <input type="checkbox" class="se-native-checkbox js-engine-checkbox" data-engine-id="${escapeHtml(engine.id)}" ${isChecked ? 'checked' : ''} />
               <span class="se-checkmark" aria-hidden="true"></span>
+              ${renderFaviconHtml(engine.urlTemplate)}
               <div class="se-item-body">
                 <div class="se-item-title-row">
                   <span class="se-item-name">${escapeHtml(engine.name)}</span>
@@ -621,6 +688,7 @@
     }).join('');
 
     bindEngineInteractions(ungroupedList, engineMap, groupMap);
+    bindFaviconFallbacks(ungroupedList);
   }
 
   function bindEngineInteractions(container, engineMap, groupMap) {
@@ -958,11 +1026,13 @@
           <label class="se-checklist-option">
             <input type="checkbox" class="se-native-checkbox js-group-engine-pick" value="${escapeHtml(eng.id)}" ${memberSet.has(eng.id) ? 'checked' : ''} />
             <span class="se-checkmark se-checkmark-sm" aria-hidden="true"></span>
+            ${renderFaviconHtml(eng.urlTemplate, true)}
             <span class="se-checklist-option-main">${escapeHtml(eng.name)}</span>
             ${metaHtml}
           </label>
         `;
       }).join('');
+      bindFaviconFallbacks(groupEnginesPicker);
     }
 
     modalGroup.style.display = 'flex';
