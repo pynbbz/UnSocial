@@ -407,6 +407,33 @@
   flex-shrink: 0;
 }
 
+.se-group-chip-expand {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  align-self: stretch;
+  width: 30px;
+  flex-shrink: 0;
+  background: transparent;
+  border: none;
+  border-left: 1px solid rgba(255, 255, 255, 0.07);
+  color: var(--text-muted);
+  cursor: pointer;
+  padding: 0;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.se-group-chip-expand:hover,
+.se-group-chip-expand:active {
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--text-main);
+}
+
+.se-group-card.is-checked .se-group-chip-expand {
+  border-left-color: rgba(255, 255, 255, 0.14);
+  color: #c5cad3;
+}
+
 .se-group-body {
   display: none;
   border-top: 1px solid var(--border);
@@ -897,7 +924,90 @@
   }
 
   .se-groups-list {
-    flex-direction: column-reverse;
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: 6px;
+  }
+
+  .se-groups-list > .se-empty-line {
+    flex: 1 1 100%;
+    width: 100%;
+  }
+
+  .se-group-card.is-expanded {
+    flex: 1 1 100%;
+    width: 100%;
+  }
+
+  .se-group-card:not(.is-expanded) {
+    flex: 0 1 auto;
+    max-width: 100%;
+    border-radius: 9px;
+  }
+
+  .se-group-card:not(.is-expanded).is-checked {
+    border-color: #8c939d;
+    background: #23262c;
+  }
+
+  .se-group-card:not(.is-expanded).is-partial {
+    border-color: #545b66;
+    background: #1b1e23;
+  }
+
+  .se-group-card:not(.is-expanded) .se-group-header {
+    gap: 0;
+    padding: 0;
+    min-height: 34px;
+  }
+
+  .se-group-card:not(.is-expanded) .se-checkbox-hit {
+    align-self: stretch;
+    padding: 8px 5px 8px 9px;
+  }
+
+  .se-group-card:not(.is-expanded) .se-checkmark {
+    width: 15px;
+    height: 15px;
+    border-radius: 4px;
+  }
+
+  .se-group-card:not(.is-expanded) .se-native-checkbox:checked + .se-checkmark::after {
+    width: 4px;
+    height: 7.5px;
+  }
+
+  .se-group-card:not(.is-expanded) .se-native-checkbox:indeterminate + .se-checkmark::after {
+    width: 7px;
+  }
+
+  .se-group-card:not(.is-expanded) .se-group-toggle {
+    flex: 0 1 auto;
+    align-self: stretch;
+    padding: 7px 7px 7px 1px;
+    gap: 4px;
+  }
+
+  .se-group-card:not(.is-expanded) .se-group-toggle .se-chevron {
+    display: none;
+  }
+
+  .se-group-card:not(.is-expanded) .se-item-name {
+    font-size: 13px;
+    font-weight: 600;
+  }
+
+  .se-group-card:not(.is-expanded).is-checked .se-group-count {
+    color: #c5cad3;
+  }
+
+  .se-group-card:not(.is-expanded) .se-group-chip-expand {
+    display: inline-flex;
+  }
+
+  .se-group-card:not(.is-expanded) .se-item-actions {
+    display: none;
   }
 
   .se-search-dock {

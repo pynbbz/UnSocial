@@ -11,6 +11,7 @@
     eye: `<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"></path><circle cx="12" cy="12" r="3"></circle></svg>`,
     eyeOff: `<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"></path><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c6.5 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"></path><path d="M6.61 6.61A13.52 13.52 0 0 0 2 12s3.5 7 10 7a9.74 9.74 0 0 0 5.39-1.61"></path><line x1="2" y1="2" x2="22" y2="22"></line></svg>`,
     chevronRight: `<svg class="se-chevron" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>`,
+    chevronDown: `<svg class="se-chevron-down" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>`,
     edit: `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"></path></svg>`,
     removeFromGroup: `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><line x1="8" y1="12" x2="16" y2="12"></line></svg>`,
     trash: `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>`,
@@ -18,12 +19,14 @@
     globe: `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><line x1="3" y1="12" x2="21" y2="12"></line><path d="M12 3a14 14 0 0 1 0 18 14 14 0 0 1 0-18Z"></path></svg>`,
   };
 
-  // State
+  // State (selections & expanded groups are session-only — never persisted across tab opens)
   let authToken = localStorage.getItem('unsocial_remote_token') || sessionStorage.getItem('unsocial_remote_token') || '';
   let engines = [];
   let groups = [];
-  let selectedEngineIds = loadSavedSet(SELECTED_STORAGE_KEY);
-  let expandedGroupIds = loadSavedSet(EXPANDED_STORAGE_KEY);
+  let selectedEngineIds = new Set();
+  let expandedGroupIds = new Set();
+
+  const mobileLayoutQuery = window.matchMedia('(max-width: 640px)');
 
   // DOM Elements
   const viewLogin = document.getElementById('view-login');
@@ -97,53 +100,52 @@
     });
   }
 
-  // ── Persistence Helpers ───────────────────────────────────────────────────
-  function loadSavedSet(key) {
+  // ── Session State Helpers ─────────────────────────────────────────────────
+  function clearLegacyStorage() {
     try {
-      const raw = localStorage.getItem(key);
-      if (!raw) return new Set();
-      const parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? new Set(parsed) : new Set();
-    } catch {
-      return new Set();
-    }
-  }
-
-  function persistSet(key, set) {
-    try {
-      localStorage.setItem(key, JSON.stringify([...set]));
+      localStorage.removeItem(SELECTED_STORAGE_KEY);
+      localStorage.removeItem(EXPANDED_STORAGE_KEY);
     } catch (_) {}
   }
 
-  function persistSelection() {
-    persistSet(SELECTED_STORAGE_KEY, selectedEngineIds);
-  }
+  // Purge any previously persisted selections/expanded state from earlier versions
+  clearLegacyStorage();
 
-  function persistExpanded() {
-    persistSet(EXPANDED_STORAGE_KEY, expandedGroupIds);
+  function resetSessionState() {
+    selectedEngineIds.clear();
+    expandedGroupIds.clear();
+    clearLegacyStorage();
+    groupsList.querySelectorAll('.se-group-card.is-expanded').forEach((card) => {
+      card.classList.remove('is-expanded');
+      card.querySelectorAll('.js-toggle-group, .js-expand-group').forEach((btn) => {
+        btn.setAttribute('aria-expanded', 'false');
+      });
+    });
+    syncSelectionUI();
   }
 
   function pruneState() {
     const validEngineIds = new Set(engines.map((e) => e.id));
-    let selChanged = false;
     for (const id of [...selectedEngineIds]) {
       if (!validEngineIds.has(id)) {
         selectedEngineIds.delete(id);
-        selChanged = true;
       }
     }
-    if (selChanged) persistSelection();
 
     const validGroupIds = new Set(groups.map((g) => g.id));
-    let expChanged = false;
     for (const id of [...expandedGroupIds]) {
       if (!validGroupIds.has(id)) {
         expandedGroupIds.delete(id);
-        expChanged = true;
       }
     }
-    if (expChanged) persistExpanded();
   }
+
+  // Ensure browser back-forward cache restoration never shows stale selections
+  window.addEventListener('pageshow', (event) => {
+    if (event.persisted) {
+      resetSessionState();
+    }
+  });
 
   // ── Helper: API Request ───────────────────────────────────────────────────
   function resolveEndpoint(endpoint) {
@@ -369,6 +371,10 @@
         cb.checked = state === 'all';
         cb.indeterminate = state === 'partial';
       }
+      const countEl = card.querySelector('.se-group-count');
+      if (countEl) {
+        countEl.textContent = getGroupCountLabel(group);
+      }
     });
 
     // Sync every engine row across all expanded groups & Not Grouped
@@ -407,6 +413,19 @@
     if (checkedCount === 0) return 'none';
     if (checkedCount === ids.length) return 'all';
     return 'partial';
+  }
+
+  function getGroupCountLabel(group) {
+    const ids = Array.isArray(group.engineIds) ? group.engineIds : [];
+    if (ids.length === 0) return '0';
+    let checkedCount = 0;
+    for (const id of ids) {
+      if (selectedEngineIds.has(id)) checkedCount++;
+    }
+    if (checkedCount > 0 && checkedCount < ids.length) {
+      return `${checkedCount}/${ids.length}`;
+    }
+    return String(ids.length);
   }
 
   function formatEngineUrlHtml(urlTemplate) {
@@ -482,7 +501,7 @@
     return `
       <div class="se-engine-row${isChecked ? ' is-checked' : ''}" data-engine-id="${escapeHtml(engine.id)}">
         <label class="se-check-area">
-          <input type="checkbox" class="se-native-checkbox js-engine-checkbox" data-engine-id="${escapeHtml(engine.id)}" ${isChecked ? 'checked' : ''} />
+          <input type="checkbox" class="se-native-checkbox js-engine-checkbox" data-engine-id="${escapeHtml(engine.id)}" autocomplete="off" ${isChecked ? 'checked' : ''} />
           <span class="se-checkmark se-checkmark-sm" aria-hidden="true"></span>
           ${renderFaviconHtml(engine.urlTemplate, true)}
           <div class="se-item-body">
@@ -537,13 +556,16 @@
         <div class="${cardClasses}" data-group-id="${escapeHtml(group.id)}">
           <div class="se-group-header">
             <label class="se-checkbox-hit" title="Select group">
-              <input type="checkbox" class="se-native-checkbox js-group-checkbox" data-group-id="${escapeHtml(group.id)}" ${state === 'all' ? 'checked' : ''} />
+              <input type="checkbox" class="se-native-checkbox js-group-checkbox" data-group-id="${escapeHtml(group.id)}" autocomplete="off" ${state === 'all' ? 'checked' : ''} />
               <span class="se-checkmark" aria-hidden="true"></span>
             </label>
             <button type="button" class="se-group-toggle js-toggle-group" data-group-id="${escapeHtml(group.id)}" aria-expanded="${isExpanded ? 'true' : 'false'}">
               ${ICONS.chevronRight}
               <span class="se-item-name">${escapeHtml(group.name)}</span>
-              <span class="se-group-count">${memberEngines.length}</span>
+              <span class="se-group-count">${escapeHtml(getGroupCountLabel(group))}</span>
+            </button>
+            <button type="button" class="se-group-chip-expand js-expand-group" data-group-id="${escapeHtml(group.id)}" aria-expanded="${isExpanded ? 'true' : 'false'}" title="Expand group" aria-label="Expand ${escapeHtml(group.name)}">
+              ${ICONS.chevronDown}
             </button>
             <div class="se-item-actions">
               <button type="button" class="se-icon-btn js-edit-group" data-group-id="${escapeHtml(group.id)}" title="Edit group" aria-label="Edit group">${ICONS.edit}</button>
@@ -557,6 +579,43 @@
       `;
     }).join('');
 
+    function toggleGroupSelection(group) {
+      const ids = Array.isArray(group.engineIds) ? group.engineIds : [];
+      if (ids.length === 0) {
+        showToast(`Group "${group.name}" has no engines yet`);
+        syncSelectionUI();
+        return;
+      }
+      const currentState = getGroupCheckState(group);
+      if (currentState === 'all') {
+        for (const id of ids) selectedEngineIds.delete(id);
+      } else {
+        for (const id of ids) selectedEngineIds.add(id);
+      }
+      syncSelectionUI();
+    }
+
+    function toggleGroupExpanded(group, card, { autoSelect = false } = {}) {
+      const gid = group.id;
+      const willExpand = !expandedGroupIds.has(gid);
+      if (willExpand) {
+        expandedGroupIds.add(gid);
+        if (autoSelect) {
+          const ids = Array.isArray(group.engineIds) ? group.engineIds : [];
+          if (ids.length > 0 && getGroupCheckState(group) === 'none') {
+            for (const id of ids) selectedEngineIds.add(id);
+            syncSelectionUI();
+          }
+        }
+      } else {
+        expandedGroupIds.delete(gid);
+      }
+      card.classList.toggle('is-expanded', willExpand);
+      card.querySelectorAll('.js-toggle-group, .js-expand-group').forEach((b) => {
+        b.setAttribute('aria-expanded', willExpand ? 'true' : 'false');
+      });
+    }
+
     // Group checkboxes (apply indeterminate state & listeners)
     groupsList.querySelectorAll('.js-group-checkbox').forEach((cb) => {
       const group = groupMap.get(cb.dataset.groupId);
@@ -564,46 +623,33 @@
       cb.indeterminate = getGroupCheckState(group) === 'partial';
 
       cb.addEventListener('change', () => {
-        const ids = Array.isArray(group.engineIds) ? group.engineIds : [];
-        if (ids.length === 0) {
-          cb.checked = false;
-          cb.indeterminate = false;
-          showToast(`Group "${group.name}" has no engines yet`);
-          return;
-        }
-        const currentState = getGroupCheckState(group);
-        if (currentState === 'all') {
-          for (const id of ids) selectedEngineIds.delete(id);
-        } else {
-          for (const id of ids) selectedEngineIds.add(id);
-        }
-        persistSelection();
-        syncSelectionUI();
+        toggleGroupSelection(group);
       });
     });
 
-    // Collapsible group toggles (expanding auto-selects all engines in the group)
+    // Mobile collapsed chips: tapping the group name selects/deselects; expanded/desktop toggles expand
     groupsList.querySelectorAll('.js-toggle-group').forEach((btn) => {
       btn.addEventListener('click', () => {
         const gid = btn.dataset.groupId;
         const card = btn.closest('.se-group-card');
         const group = groupMap.get(gid);
         if (!card || !group) return;
-        const willExpand = !expandedGroupIds.has(gid);
-        if (willExpand) {
-          expandedGroupIds.add(gid);
-          const ids = Array.isArray(group.engineIds) ? group.engineIds : [];
-          if (ids.length > 0) {
-            for (const id of ids) selectedEngineIds.add(id);
-            persistSelection();
-            syncSelectionUI();
-          }
+        if (mobileLayoutQuery.matches && !expandedGroupIds.has(gid)) {
+          toggleGroupSelection(group);
         } else {
-          expandedGroupIds.delete(gid);
+          toggleGroupExpanded(group, card, { autoSelect: true });
         }
-        card.classList.toggle('is-expanded', willExpand);
-        btn.setAttribute('aria-expanded', willExpand ? 'true' : 'false');
-        persistExpanded();
+      });
+    });
+
+    // Dedicated expand button on compact mobile collapsed chips (expands without toggling selection)
+    groupsList.querySelectorAll('.js-expand-group').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const gid = btn.dataset.groupId;
+        const card = btn.closest('.se-group-card');
+        const group = groupMap.get(gid);
+        if (!card || !group) return;
+        toggleGroupExpanded(group, card, { autoSelect: false });
       });
     });
 
@@ -667,7 +713,7 @@
         <div class="se-engine-card${isChecked ? ' is-checked' : ''}" data-engine-id="${escapeHtml(engine.id)}">
           <div class="se-engine-card-row">
             <label class="se-check-area">
-              <input type="checkbox" class="se-native-checkbox js-engine-checkbox" data-engine-id="${escapeHtml(engine.id)}" ${isChecked ? 'checked' : ''} />
+              <input type="checkbox" class="se-native-checkbox js-engine-checkbox" data-engine-id="${escapeHtml(engine.id)}" autocomplete="off" ${isChecked ? 'checked' : ''} />
               <span class="se-checkmark" aria-hidden="true"></span>
               ${renderFaviconHtml(engine.urlTemplate)}
               <div class="se-item-body">
@@ -700,7 +746,6 @@
         } else {
           selectedEngineIds.delete(id);
         }
-        persistSelection();
         syncSelectionUI();
       });
     });
@@ -764,7 +809,6 @@
 
   btnClearSelection.addEventListener('click', () => {
     selectedEngineIds.clear();
-    persistSelection();
     syncSelectionUI();
   });
 
@@ -814,6 +858,11 @@
       showPopupBlockedFallback(remaining);
       return;
     }
+
+    // Clear all selections & collapse groups before closing/navigating away
+    resetSessionState();
+    searchQueryInput.value = '';
+    btnClearQuery.style.display = 'none';
 
     if (canSelfClose) {
       try { window.close(); } catch (_) {}
@@ -983,7 +1032,6 @@
       engines = res.engines || [];
       groups = res.groups || [];
       selectedEngineIds.delete(engine.id);
-      persistSelection();
       pruneState();
       renderAll();
       showToast(`Deleted "${engine.name}"`);
@@ -1099,7 +1147,6 @@
       engines = res.engines || [];
       groups = res.groups || [];
       expandedGroupIds.delete(group.id);
-      persistExpanded();
       pruneState();
       renderAll();
       showToast(`Deleted group "${group.name}"`);
