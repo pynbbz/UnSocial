@@ -22,8 +22,8 @@ if (portableDir) {
       if (fs.existsSync(oldConfig)) {
         fs.copyFileSync(oldConfig, path.join(newUserData, 'config.json'));
       }
-      // Copy Local Storage, Session Storage, feeds (directories)
-      const dirsToCopy = ['Local Storage', 'Session Storage', 'feeds', 'GPUCache', 'Network'];
+      // Copy Local Storage, Session Storage, feeds, story-media (directories)
+      const dirsToCopy = ['Local Storage', 'Session Storage', 'feeds', 'story-media', 'GPUCache', 'Network'];
       for (const dir of dirsToCopy) {
         const src = path.join(oldUserData, dir);
         if (fs.existsSync(src) && fs.statSync(src).isDirectory()) {
@@ -116,6 +116,20 @@ app.on('second-instance', () => {
 });
 
 const { scrapeInstagramProfile } = require('./scraper');
+const {
+  scrapeInstagramStories,
+  parseInstagramStoriesInput,
+  normalizeInstagramUsername,
+  installAnonymousStoryBlocker,
+} = require('./scraper-instagram-stories');
+const {
+  DEFAULT_STORY_RETENTION_DAYS,
+  parseRetentionDays,
+  sanitizeStoryUserKey,
+  cleanupExpiredStoryMedia,
+  deleteUserStoryMedia,
+  getStoryStorageStats,
+} = require('./story-storage');
 const { scrapeTwitterProfile, getTwitterProfileUrl, normalizeTwitterUsername } = require('./scraper-twitter');
 const { scrapeFacebookProfile } = require('./scraper-facebook');
 const { scrapeLinkedInProfile } = require('./scraper-linkedin');
@@ -147,6 +161,7 @@ const store = new Store({
     tunnelAutoStart: false,
     feedToken: '',   // When non-empty, all feed-server requests require this token
     feedPublicBaseUrl: '', // Optional origin for RSS/Atom self-links (LAN / port proxy); empty = localhost
+    storyRetentionDays: DEFAULT_STORY_RETENTION_DAYS, // Days to retain locally downloaded IG story images/videos
     remoteUsername: 'admin',
     remotePassword: '',
     remoteSessionSecret: '',
@@ -406,6 +421,90 @@ function startStaleFeedMonitor() {
   staleFeedCheckInterval = setInterval(checkStaleFeedsNotifications, 15 * 60 * 1000);
 }
 
+// ── Periodic Story Media Retention Cleanup ────────────────────────────────
+
+let storyCleanupStartupTimer = null;
+let storyCleanupInterval = null;
+const STORY_CLEANUP_INTERVAL_MS = 6 * 60 * 60 * 1000; // every 6 hours
+
+async function runStoryMediaCleanup() {
+  try {
+    const feeds = store.get('feeds') || [];
+    const activeStoryUsernames = feeds
+      .filter((f) => f.platform === 'instagram-stories')
+      .map((f) => f.username);
+
+    const result = await cleanupExpiredStoryMedia(store, activeStoryUsernames);
+
+    if (result.deletedFiles > 0) {
+      console.log(
+        `[StoryCleanup] Deleted ${result.deletedFiles} expired media file(s) (${Math.round(result.freedBytes / 1024)} KB)`
+      );
+    }
+
+    // Regenerate RSS/Atom feeds for any story feed whose expired items were pruned
+    if (Array.isArray(result.affectedUsers) && result.affectedUsers.length > 0) {
+      let feedsUpdated = false;
+      for (const affected of result.affectedUsers) {
+        const currentFeeds = store.get('feeds') || [];
+        const idx = currentFeeds.findIndex(
+          (f) => f.platform === 'instagram-stories' && sanitizeStoryUserKey(f.username) === affected.userKey
+        );
+        if (idx === -1) continue;
+        const targetFeed = currentFeeds[idx];
+        const feedKey = sanitizeFeedKey(targetFeed.feedKey || targetFeed.username);
+        const profileData = {
+          username: targetFeed.username,
+          fullName: affected.archive?.fullName || targetFeed.username,
+          biography: affected.archive?.biography || '',
+          profilePicUrl: affected.archive?.profilePicUrl || '',
+          igUserId: affected.archive?.igUserId || targetFeed.igUserId || null,
+          feedKey,
+          alias: targetFeed.alias,
+          fullUrl: targetFeed.fullUrl || targetFeed.url,
+          filterKeywords: targetFeed.filterKeywords || [],
+          posts: affected.posts,
+        };
+        try {
+          const genRes = await generateFeed(feedKey, profileData, store, 'instagram-stories');
+          const freshFeeds = store.get('feeds') || [];
+          const freshIdx = freshFeeds.findIndex(
+            (f) => f.platform === 'instagram-stories' && f.username === targetFeed.username
+          );
+          if (freshIdx !== -1) {
+            freshFeeds[freshIdx].postCount = genRes?.postCount ?? affected.posts.length;
+            freshFeeds[freshIdx].latestPostDate = computeLatestPostDate(affected.posts, null);
+            store.set('feeds', freshFeeds);
+            feedsUpdated = true;
+          }
+        } catch (err) {
+          console.error(`[StoryCleanup] Failed to regenerate feed for @${targetFeed.username}:`, err.message);
+        }
+      }
+      if (feedsUpdated) {
+        notifyFeedsUpdated();
+      }
+    }
+
+    return result;
+  } catch (err) {
+    console.error('[StoryCleanup] Error during cleanup sweep:', err.message);
+    return { deletedFiles: 0, freedBytes: 0, affectedUsers: [] };
+  }
+}
+
+function startStoryMediaCleanupMonitor() {
+  if (storyCleanupStartupTimer) clearTimeout(storyCleanupStartupTimer);
+  if (storyCleanupInterval) clearInterval(storyCleanupInterval);
+  storyCleanupStartupTimer = setTimeout(() => {
+    storyCleanupStartupTimer = null;
+    runStoryMediaCleanup();
+  }, 15_000);
+  storyCleanupInterval = setInterval(() => {
+    runStoryMediaCleanup();
+  }, STORY_CLEANUP_INTERVAL_MS);
+}
+
 // ── Smart Staggered Feed Refresher ─────────────────────────────────────────
 
 let refreshTimeout = null;
@@ -480,6 +579,11 @@ async function scrapeFeedByPlatform(feed, labelPrefix = 'Scrape') {
       feed.scrollCount,
       { usesLogin: Boolean(feed.usesLogin) }
     );
+  } else if (platform === 'instagram-stories') {
+    promise = scrapeInstagramStories(feed.username, {
+      store,
+      cachedUserId: feed.igUserId || null,
+    });
   } else {
     promise = scrapeInstagramProfile(feed.username);
   }
@@ -613,6 +717,9 @@ async function refreshOldestFeed() {
       currentFeeds[idx].postCount = feedResult?.postCount ?? profileData.posts.length;
       delete currentFeeds[idx].needsTwitterAllRefresh;
       currentFeeds[idx].latestPostDate = computeLatestPostDate(profileData.posts, currentFeeds[idx].latestPostDate || null);
+      if (platform === 'instagram-stories' && profileData.igUserId) {
+        currentFeeds[idx].igUserId = profileData.igUserId;
+      }
       if (platform === 'custom') {
         applyCustomSuccessFields(currentFeeds[idx], profileData.loginState);
       }
@@ -745,6 +852,9 @@ app.whenReady().then(async () => {
   const realisticUA = getRealisticUserAgent();
   ses.setUserAgent(realisticUA);
 
+  // Defense-in-depth: block any Instagram story-seen request from hidden story scraper windows
+  installAnonymousStoryBlocker(ses);
+
   // Strip restrictive Content-Security-Policy on LinkedIn so embedded resources and subframes don't trigger ERR_BLOCKED_BY_CSP
   ses.webRequest.onHeadersReceived(
     { urls: ['*://*.linkedin.com/*', '*://*.licdn.com/*'] },
@@ -777,6 +887,7 @@ app.whenReady().then(async () => {
   });
   startInternetMonitor();
   startStaleFeedMonitor();
+  startStoryMediaCleanupMonitor();
   scheduleNextRefresh();
 
   // Forward tunnel status changes to the renderer + update tray icon
@@ -923,6 +1034,9 @@ app.whenReady().then(async () => {
                   currentFeeds[idx].postCount = genResult?.postCount ?? profileData.posts.length;
                   delete currentFeeds[idx].needsTwitterAllRefresh;
                   currentFeeds[idx].latestPostDate = computeLatestPostDate(profileData.posts, currentFeeds[idx].latestPostDate || null);
+                  if (plat === 'instagram-stories' && profileData.igUserId) {
+                    currentFeeds[idx].igUserId = profileData.igUserId;
+                  }
                   if (plat === 'custom') {
                     applyCustomSuccessFields(currentFeeds[idx], profileData.loginState);
                   }
@@ -964,6 +1078,8 @@ function cleanupOnShutdown() {
   if (tunnelPollTimer) { clearTimeout(tunnelPollTimer); tunnelPollTimer = null; }
   if (internetCheckInterval) { clearInterval(internetCheckInterval); internetCheckInterval = null; }
   if (staleFeedCheckInterval) { clearInterval(staleFeedCheckInterval); staleFeedCheckInterval = null; }
+  if (storyCleanupStartupTimer) { clearTimeout(storyCleanupStartupTimer); storyCleanupStartupTimer = null; }
+  if (storyCleanupInterval) { clearInterval(storyCleanupInterval); storyCleanupInterval = null; }
   stopFeedServer();
   Promise.resolve(tunnel.stopTunnel(store)).catch(() => {});
 }
@@ -1176,7 +1292,7 @@ function openLoginWindow() {
       url === 'https://www.instagram.com/' ||
       url === 'https://www.instagram.com'
     ) {
-      sendToMain('login-status', { platform: 'instagram', loggedIn: true });
+      sendToMain('login-status', { platform: 'instagram', loggedIn: true, confirmed: true });
       if (loginWindow && !loginWindow.isDestroyed()) loginWindow.close();
     }
   });
@@ -1280,7 +1396,7 @@ function openTwitterLoginWindow() {
       if (authCookie && !twitterLoginClosed) {
         twitterLoginClosed = true;
         if (twitterPollTimer) { clearInterval(twitterPollTimer); twitterPollTimer = null; }
-        sendToMain('login-status', { platform: 'twitter', loggedIn: true });
+        sendToMain('login-status', { platform: 'twitter', loggedIn: true, confirmed: true });
         if (twitterLoginWindow && !twitterLoginWindow.isDestroyed()) twitterLoginWindow.close();
         return true;
       }
@@ -1343,7 +1459,7 @@ function openFacebookLoginWindow() {
       url.startsWith('https://www.facebook.com/?') ||
       url.startsWith('https://www.facebook.com/home')
     ) {
-      sendToMain('login-status', { platform: 'facebook', loggedIn: true });
+      sendToMain('login-status', { platform: 'facebook', loggedIn: true, confirmed: true });
       if (facebookLoginWindow && !facebookLoginWindow.isDestroyed()) facebookLoginWindow.close();
     }
   });
@@ -1395,7 +1511,7 @@ function openLinkedInLoginWindow() {
       if (authCookie && !linkedinLoginClosed) {
         linkedinLoginClosed = true;
         if (linkedinPollTimer) { clearInterval(linkedinPollTimer); linkedinPollTimer = null; }
-        sendToMain('login-status', { platform: 'linkedin', loggedIn: true });
+        sendToMain('login-status', { platform: 'linkedin', loggedIn: true, confirmed: true });
         if (linkedinLoginWindow && !linkedinLoginWindow.isDestroyed()) linkedinLoginWindow.close();
         return true;
       }
@@ -1474,7 +1590,7 @@ function openRedditLoginWindow() {
       const cookies = await session.defaultSession.cookies.get({ domain: 'reddit.com' });
       const authCookie = cookies.find((c) => (c.name === 'reddit_session' || c.name === 'token' || c.name === 'session') && c.value.length > 0);
       if (authCookie && !url.includes('/login') && !url.includes('/register') && !url.includes('/password')) {
-        sendToMain('login-status', { platform: 'reddit', loggedIn: true });
+        sendToMain('login-status', { platform: 'reddit', loggedIn: true, confirmed: true });
         if (redditLoginWindow && !redditLoginWindow.isDestroyed()) redditLoginWindow.close();
       }
     } catch (_) {}
@@ -1575,7 +1691,7 @@ async function checkLoginStatus() {
     sendToMain('login-status', { platform: 'instagram', loggedIn });
     if (!loggedIn) {
       const feeds = store.get('feeds');
-      if (feeds.some((f) => (f.platform || 'instagram') === 'instagram')) {
+      if (feeds.some((f) => (f.platform || 'instagram') === 'instagram' || f.platform === 'instagram-stories')) {
         addNotificationIfUnique('warning', 'Instagram session expired — please log in again', 'Instagram session');
       }
     } else {
@@ -2067,6 +2183,32 @@ function parseFeedCoreInput(input, fallbackFeedKey = '') {
     if (input.platform === 'calendar') {
       return parseCalendarInput(input, { forceCalendar: true });
     }
+    if (input.platform === 'instagram-stories') {
+      const rawStoryInput = String(input.username || rawUrl || '').trim();
+      const fromStories = parseInstagramStoriesInput(rawStoryInput);
+      let uname = fromStories ? fromStories.username : '';
+      if (!uname) {
+        const igProfileMatch = rawStoryInput.match(
+          /^(?:https?:\/\/)?(?:(?:www|m)\.)?instagram\.com\/([a-zA-Z0-9._]+)(?:[/?#].*)?$/i
+        );
+        uname = igProfileMatch ? igProfileMatch[1] : normalizeInstagramUsername(rawStoryInput);
+      }
+      if (
+        !uname ||
+        !/^[a-zA-Z0-9._]{1,30}$/.test(uname) ||
+        ['stories', 'explore', 'reels', 'accounts', 'direct', 'p', 'reel'].includes(uname.toLowerCase())
+      ) {
+        return null;
+      }
+      const feedKey = fallbackFeedKey || input.feedKey || sanitizeFeedKey(`${uname}-stories`);
+      return {
+        username: uname,
+        platform: 'instagram-stories',
+        feedKey,
+        alias: (input.alias && String(input.alias).trim()) || `${uname} (Stories)`,
+        fullUrl: `https://www.instagram.com/stories/${uname}/`,
+      };
+    }
     if (input.platform === 'reddit' || isRedditUrl || /^\/?(?:r|u|user)\//i.test(rawUrl)) {
       const fromUrl = parseRedditInput(rawUrl) || {};
       const username = input.username || fromUrl.username || 'r-reddit-feed';
@@ -2129,6 +2271,8 @@ function resolveProfileUrl(platform, username, parsed, profileData, input, isPri
       return profileData.siteUrl || parsed.siteUrl || parsed.fullUrl || rawFallback;
     case 'telegram':
       return isPrivateTg ? `https://t.me/${username}` : `https://t.me/s/${username}`;
+    case 'instagram-stories':
+      return `https://www.instagram.com/stories/${username}/`;
     case 'instagram':
     default:
       return `https://www.instagram.com/${username}/`;
@@ -2165,7 +2309,7 @@ async function addFeedCore(input) {
     }
   }
 
-  if (!profileData || !Array.isArray(profileData.posts) || profileData.posts.length < 1) {
+  if (!profileData || !Array.isArray(profileData.posts) || (platform !== 'instagram-stories' && profileData.posts.length < 1)) {
     throw new Error(buildEmptyPostsErrorMessage(platform, parsed, username));
   }
 
@@ -2174,12 +2318,13 @@ async function addFeedCore(input) {
 
   const isPrivateTg = platform === 'telegram' && Boolean(profileData.isPrivate ?? parsed.isPrivate ?? username.startsWith('c/'));
   const profileUrl = resolveProfileUrl(platform, username, parsed, profileData, input, isPrivateTg);
-  const feedKey = sanitizeFeedKey(parsed.feedKey || username);
+  const feedKey = sanitizeFeedKey(parsed.feedKey || (platform === 'instagram-stories' ? `${username}-stories` : username));
   const latestPostDate = computeLatestPostDate(profileData.posts, null);
 
   const defaultAlias =
     (platform === 'calendar' && !hasExplicitAlias && profileData.fullName ? profileData.fullName : null) ||
     parsed.alias ||
+    (platform === 'instagram-stories' ? `${username} (Stories)` : null) ||
     (platform === 'telegram' && isPrivateTg && profileData.fullName ? profileData.fullName : username);
 
   const entry = {
@@ -2187,6 +2332,7 @@ async function addFeedCore(input) {
     username,
     feedKey,
     platform,
+    igUserId: platform === 'instagram-stories' ? (profileData.igUserId || parsed.igUserId || null) : undefined,
     isPrivate: platform === 'telegram' ? isPrivateTg : undefined,
     chatId: platform === 'telegram' ? (profileData.chatId || parsed.chatId || null) : undefined,
     calendarProvider: platform === 'calendar' ? (profileData.calendarProvider || parsed.calendarProvider || 'ics') : undefined,
@@ -2195,7 +2341,7 @@ async function addFeedCore(input) {
     subTab: parsed.subTab || null,
     fullUrl: platform === 'twitter'
       ? profileUrl
-      : (parsed.fullUrl || (platform === 'txt' || platform === 'reddit' || platform === 'telegram' || platform === 'calendar' ? profileUrl : null)),
+      : (parsed.fullUrl || (platform === 'txt' || platform === 'reddit' || platform === 'telegram' || platform === 'calendar' || platform === 'instagram-stories' ? profileUrl : null)),
     alias: defaultAlias,
     directExternalLink: Boolean(parsed.directExternalLink),
     filterKeywords: parsed.filterKeywords || [],
@@ -2276,7 +2422,7 @@ async function reconfigureFeedCore(oldUsername, oldPlatform, input) {
     }
   }
 
-  if (!profileData || !Array.isArray(profileData.posts) || profileData.posts.length < 1) {
+  if (!profileData || !Array.isArray(profileData.posts) || (platform !== 'instagram-stories' && profileData.posts.length < 1)) {
     throw new Error(buildEmptyPostsErrorMessage(platform, parsed, username));
   }
 
@@ -2294,6 +2440,7 @@ async function reconfigureFeedCore(oldUsername, oldPlatform, input) {
     existing.alias ||
     (platform === 'calendar' && profileData.fullName ? profileData.fullName : null) ||
     parsed.alias ||
+    (platform === 'instagram-stories' ? `${username} (Stories)` : null) ||
     (platform === 'telegram' && isPrivateTg && profileData.fullName ? profileData.fullName : username);
 
   const updatedEntry = {
@@ -2301,6 +2448,7 @@ async function reconfigureFeedCore(oldUsername, oldPlatform, input) {
     username,
     feedKey,
     platform,
+    igUserId: platform === 'instagram-stories' ? (profileData.igUserId || parsed.igUserId || existing.igUserId || null) : undefined,
     isPrivate: platform === 'telegram' ? isPrivateTg : undefined,
     chatId: platform === 'telegram' ? (profileData.chatId || parsed.chatId || null) : undefined,
     calendarProvider: platform === 'calendar' ? (profileData.calendarProvider || parsed.calendarProvider || 'ics') : undefined,
@@ -2309,7 +2457,7 @@ async function reconfigureFeedCore(oldUsername, oldPlatform, input) {
     subTab: parsed.subTab || null,
     fullUrl: platform === 'twitter'
       ? profileUrl
-      : (parsed.fullUrl || (platform === 'txt' || platform === 'reddit' || platform === 'telegram' || platform === 'calendar' ? profileUrl : null)),
+      : (parsed.fullUrl || (platform === 'txt' || platform === 'reddit' || platform === 'telegram' || platform === 'calendar' || platform === 'instagram-stories' ? profileUrl : null)),
     alias: resolvedAlias,
     directExternalLink: typeof parsed.directExternalLink === 'boolean'
       ? parsed.directExternalLink
@@ -2346,6 +2494,9 @@ async function reconfigureFeedCore(oldUsername, oldPlatform, input) {
   // Resolve any previous errors or stale warnings for old and new usernames
   resolveNotificationsForFeed(oldUsername);
   removeStaleNotificationsForFeed(oldUsername);
+  if (origPlat === 'instagram-stories' && (platform !== 'instagram-stories' || username !== oldUsername)) {
+    deleteUserStoryMedia(oldUsername).catch(() => {});
+  }
   if (username !== oldUsername) {
     resolveNotificationsForFeed(username);
     removeStaleNotificationsForFeed(username);
@@ -2835,6 +2986,9 @@ ipcMain.handle('remove-feed', (_e, username, platform) => {
         } catch (_) {}
       }
     }
+    if (plat === 'instagram-stories') {
+      deleteUserStoryMedia(removed.username).catch(() => {});
+    }
     resolveNotificationsForFeed(username);
     removeStaleNotificationsForFeed(username);
   }
@@ -2896,6 +3050,9 @@ async function refreshFeedCore(username, platform) {
         postCount: genResultRef?.postCount ?? profileData.posts.length,
         latestPostDate: latestPostDate || f.latestPostDate || null,
       };
+      if (platform === 'instagram-stories' && profileData.igUserId) {
+        next.igUserId = profileData.igUserId;
+      }
       if (platform === 'custom') {
         applyCustomSuccessFields(next, profileData.loginState);
       }
@@ -2969,6 +3126,9 @@ async function refreshAllCore() {
         currentFeeds[idx].postCount = genResultAll?.postCount ?? profileData.posts.length;
         delete currentFeeds[idx].needsTwitterAllRefresh;
         currentFeeds[idx].latestPostDate = computeLatestPostDate(profileData.posts, currentFeeds[idx].latestPostDate || null);
+        if (plat === 'instagram-stories' && profileData.igUserId) {
+          currentFeeds[idx].igUserId = profileData.igUserId;
+        }
         if (plat === 'custom') {
           applyCustomSuccessFields(currentFeeds[idx], profileData.loginState);
         }
@@ -3540,11 +3700,13 @@ ipcMain.handle('export-opml', (_e, groups, tunnelDomain) => {
         const isOrg = uname.startsWith('company/') || uname.startsWith('showcase/') || uname.startsWith('school/');
         const htmlUrl = (feed.platform === 'txt' || feed.platform === 'custom' || feed.platform === 'reddit' || feed.platform === 'telegram' || feed.platform === 'calendar')
           ? (feed.siteUrl || feed.fullUrl || feed.url || `${platformUrlBase[category] || ''}${uname}`)
-          : feed.platform === 'twitter'
-            ? getTwitterProfileUrl(uname)
-            : feed.platform === 'linkedin'
-              ? (isOrg ? `https://www.linkedin.com/${uname}/` : `https://www.linkedin.com/in/${uname}/`)
-              : `${platformUrlBase[category] || ''}${uname}/`;
+          : feed.platform === 'instagram-stories'
+            ? `https://www.instagram.com/stories/${uname}/`
+            : feed.platform === 'twitter'
+              ? getTwitterProfileUrl(uname)
+              : feed.platform === 'linkedin'
+                ? (isOrg ? `https://www.linkedin.com/${uname}/` : `https://www.linkedin.com/in/${uname}/`)
+                : `${platformUrlBase[category] || ''}${uname}/`;
         const title = escapeXml(feed.alias || uname);
         outlines += `      <outline text="${title}" title="${title}" type="rss" xmlUrl="${escapeXml(xmlUrl)}" htmlUrl="${escapeXml(htmlUrl)}"/>\n`;
       }
@@ -3671,6 +3833,37 @@ ipcMain.handle('set-feed-public-base-url', (_e, raw) => {
 
 ipcMain.handle('get-resolved-feed-base-url', () => {
   return resolveFeedBaseUrl(store);
+});
+
+// ── Instagram Stories Retention Settings IPC Handlers ─────────────────────
+
+ipcMain.handle('get-story-retention-settings', async () => {
+  return await getStoryStorageStats(store);
+});
+
+ipcMain.handle('set-story-retention-settings', async (_e, days) => {
+  const parsed = parseRetentionDays(days);
+  if (parsed === null) {
+    throw new Error('Retention period must be at least 1 day (up to 365 days).');
+  }
+  store.set('storyRetentionDays', parsed);
+  const cleanup = await runStoryMediaCleanup();
+  const stats = await getStoryStorageStats(store);
+  return {
+    ...stats,
+    deletedFiles: cleanup.deletedFiles,
+    freedBytes: cleanup.freedBytes,
+  };
+});
+
+ipcMain.handle('cleanup-story-media', async () => {
+  const cleanup = await runStoryMediaCleanup();
+  const stats = await getStoryStorageStats(store);
+  return {
+    ...stats,
+    deletedFiles: cleanup.deletedFiles,
+    freedBytes: cleanup.freedBytes,
+  };
 });
 
 // ── Remote Web Access IPC Handlers ─────────────────────────────────────────
@@ -3821,11 +4014,21 @@ function parseProfileInput(input) {
   );
   if (liOrgMatch) return { username: liOrgMatch[1], platform: 'linkedin' };
 
+  // Instagram Stories URL or shorthand (MUST be checked before generic Instagram profile URL!)
+  const igStoriesParsed = parseInstagramStoriesInput(input);
+  if (igStoriesParsed) return igStoriesParsed;
+
   // Instagram URL: https://www.instagram.com/username/
   const igMatch = input.match(
     /^(?:https?:\/\/)?(?:www\.)?instagram\.com\/([a-zA-Z0-9._]+)(?:[/?#].*)?$/i
   );
-  if (igMatch) return { username: igMatch[1], platform: 'instagram' };
+  if (igMatch) {
+    const igUser = igMatch[1];
+    if (['stories', 'explore', 'direct', 'accounts', 'reels', 'p', 'reel', 'tv'].includes(igUser.toLowerCase())) {
+      return null;
+    }
+    return { username: igUser, platform: 'instagram' };
+  }
 
   // .txt URL — any http(s) URL whose path ends in .txt (with optional query/hash)
   const txtMatch = input.match(/^(https?:\/\/[^?#]+\.txt(?:[?#].*)?)$/i);

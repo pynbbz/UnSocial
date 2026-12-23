@@ -26,7 +26,7 @@
             <span class="status-dot"></span>
             <span class="status-text">Instagram</span>
           </div>
-          <button type="button" class="btn-reconnect" id="ig-reconnect" title="Reconnect Instagram" style="display: none;">
+          <button type="button" class="btn-reconnect" id="ig-reconnect" title="Verify / Reconnect Instagram session" style="display: none;">
             <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/>
             </svg>
@@ -38,7 +38,7 @@
             <span class="status-dot"></span>
             <span class="status-text">Twitter / X</span>
           </div>
-          <button type="button" class="btn-reconnect" id="tw-reconnect" title="Reconnect Twitter / X" style="display: none;">
+          <button type="button" class="btn-reconnect" id="tw-reconnect" title="Verify / Reconnect Twitter / X session" style="display: none;">
             <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/>
             </svg>
@@ -50,7 +50,7 @@
             <span class="status-dot"></span>
             <span class="status-text">Facebook</span>
           </div>
-          <button type="button" class="btn-reconnect" id="fb-reconnect" title="Reconnect Facebook" style="display: none;">
+          <button type="button" class="btn-reconnect" id="fb-reconnect" title="Verify / Reconnect Facebook session" style="display: none;">
             <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/>
             </svg>
@@ -62,7 +62,7 @@
             <span class="status-dot"></span>
             <span class="status-text">LinkedIn</span>
           </div>
-          <button type="button" class="btn-reconnect" id="li-reconnect" title="Reconnect LinkedIn" style="display: none;">
+          <button type="button" class="btn-reconnect" id="li-reconnect" title="Verify / Reconnect LinkedIn session" style="display: none;">
             <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/>
             </svg>
@@ -74,7 +74,7 @@
             <span class="status-dot"></span>
             <span class="status-text">Reddit</span>
           </div>
-          <button type="button" class="btn-reconnect" id="rd-reconnect" title="Reconnect Reddit" style="display: none;">
+          <button type="button" class="btn-reconnect" id="rd-reconnect" title="Verify / Reconnect Reddit session" style="display: none;">
             <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/>
             </svg>
@@ -144,6 +144,13 @@
               <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
             </svg>
           </span>
+        </button>
+        <button type="button" id="btn-open-ig-stories-modal" class="btn btn-outline btn-ig-stories-trigger" title="Add anonymous Instagram Stories RSS feed" aria-label="Add Instagram Stories feed">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="#e1306c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="9" stroke-dasharray="4 2"/>
+            <circle cx="12" cy="12" r="5"/>
+          </svg>
+          <span>+ IG Stories</span>
         </button>
         <button type="button" id="btn-open-reddit-modal" class="btn btn-outline btn-reddit-trigger" title="Configure and add Reddit feed" aria-label="Configure and add Reddit feed">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="#FF4500" aria-hidden="true">
@@ -463,6 +470,25 @@
                 <button type="button" class="btn btn-primary btn-sm" id="btn-save-remote-auth">Save Credentials</button>
                 <span id="remote-auth-save-status" style="font-size: 12px; color: #4ade80; display: none;">✓ Saved</span>
               </div>
+            </div>
+          </div>
+
+          <!-- Instagram Stories Local Media Retention -->
+          <div class="token-section" id="story-retention-section">
+            <div class="token-header">
+              <span class="token-icon">💾</span>
+              <strong>Instagram Stories Media Cache</strong>
+              <span class="token-status" id="story-storage-summary">7 days</span>
+            </div>
+            <div class="token-body">
+              <p class="lan-feed-base-hint">Stories expire on Instagram after 24 hours. UnSocial downloads story images and videos locally (anonymously, without marking stories as seen) and automatically removes expired files after this many days to keep disk usage low.</p>
+              <div class="tunnel-settings-row">
+                <label class="tunnel-setting-label" for="story-retention-days-input">Keep media (days)</label>
+                <input type="number" id="story-retention-days-input" class="tunnel-setting-input" min="1" max="365" step="1" value="7" style="max-width: 110px;" />
+                <button type="button" class="btn btn-primary btn-sm" id="btn-save-story-retention">Save</button>
+                <button type="button" class="btn btn-outline btn-sm" id="btn-cleanup-story-media" title="Immediately remove expired story files">Clean Up Now</button>
+              </div>
+              <p class="lan-feed-base-hint" id="story-retention-env-note" style="display:none; color: #f59e0b;">Overridden by <code>UNSOCIAL_STORY_RETENTION_DAYS</code> environment variable.</p>
             </div>
           </div>
         </div>
@@ -848,6 +874,70 @@
             <button type="button" class="btn btn-outline" id="btn-cancel-calendar-modal">Cancel</button>
             <button type="button" class="btn btn-primary btn-reddit-submit" id="btn-submit-calendar-modal">
               <span class="btn-text">Add Calendar Feed</span>
+              <span class="btn-spinner" aria-hidden="true" style="display:none;">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                  <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
+                </svg>
+              </span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Instagram Stories Feed Modal -->
+    <div class="public-access-overlay" id="ig-stories-modal" style="display: none;">
+      <div class="public-access-page reddit-modal-page">
+        <div class="public-access-page-header">
+          <div class="public-access-title">
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="#e1306c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="9" stroke-dasharray="4 2"/>
+              <circle cx="12" cy="12" r="5"/>
+            </svg>
+            <h2>Instagram Stories Feed</h2>
+          </div>
+          <button class="btn-close-overlay" id="btn-close-ig-stories-modal" title="Close">✕</button>
+        </div>
+
+        <div class="public-access-content reddit-modal-content">
+          <div class="reddit-form-group">
+            <label for="ig-stories-username-input">Instagram Username or Profile / Story URL:</label>
+            <input
+              type="text"
+              id="ig-stories-username-input"
+              class="reddit-input"
+              placeholder="@username or https://www.instagram.com/stories/username/"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <div class="reddit-input-hints" style="margin-top: 8px; line-height: 1.5;">
+              <span class="subtle">
+                • Creates a <strong>separate RSS feed</strong> from the account's posts (works for both public accounts and private accounts you follow).<br/>
+                • <strong>Anonymous scraping:</strong> fetches stories read-only without ever marking them as seen on Instagram.<br/>
+                • <strong>Local media archive:</strong> images and videos are downloaded locally and retained for <strong id="ig-stories-retention-label">7 days</strong> before automatic cleanup (configurable in Public Access / Settings).
+              </span>
+            </div>
+          </div>
+
+          <div class="reddit-common-section">
+            <div class="reddit-form-group">
+              <label for="ig-stories-alias-input">Feed Title / Alias (optional):</label>
+              <input
+                type="text"
+                id="ig-stories-alias-input"
+                class="reddit-input"
+                placeholder="Leave blank for &quot;username (Stories)&quot;"
+                autocomplete="off"
+              />
+            </div>
+
+            <div id="ig-stories-modal-error" class="add-error" style="color:var(--error, #ff4d4f); font-size: 13px; display:none;"></div>
+          </div>
+
+          <div class="reddit-modal-actions">
+            <button type="button" class="btn btn-outline" id="btn-cancel-ig-stories-modal">Cancel</button>
+            <button type="button" class="btn btn-primary btn-reddit-submit" id="btn-submit-ig-stories-modal">
+              <span class="btn-text">Add Stories Feed</span>
               <span class="btn-spinner" aria-hidden="true" style="display:none;">
                 <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
                   <path d="M21 12a9 9 0 1 1-2.64-6.36"/>

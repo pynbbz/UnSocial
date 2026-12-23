@@ -151,6 +151,7 @@
         <!-- Section: Method Picker -->
         <div class="add-modes">
           <button type="button" class="mode-pill active" data-mode="quick">⚡ Quick URL</button>
+          <button type="button" class="mode-pill" data-mode="ig-stories">⭕ IG Stories</button>
           <button type="button" class="mode-pill" data-mode="reddit">🔥 Reddit Builder</button>
           <button type="button" class="mode-pill" data-mode="calendar">📅 Calendar</button>
           <button type="button" class="mode-pill" data-mode="custom">🌐 Custom Site</button>
@@ -160,7 +161,7 @@
         <section id="mode-quick" class="mode-section active">
           <div class="card">
             <div class="card-title">Paste Any URL</div>
-            <p class="card-desc">Add Reddit subreddits, Telegram channels, Google/Outlook/.ics calendars, Twitter/X, Instagram, Facebook, LinkedIn, or .txt changelogs.</p>
+            <p class="card-desc">Add Reddit subreddits, Telegram channels, Google/Outlook/.ics calendars, Twitter/X, Instagram posts or stories (<code>instagram.com/stories/user</code>), Facebook, LinkedIn, or .txt changelogs.</p>
             
             <form id="form-quick-add">
               <div class="input-with-button">
@@ -173,6 +174,36 @@
             </form>
 
             <div id="quick-add-status" class="status-msg" style="display:none;"></div>
+          </div>
+        </section>
+
+        <!-- Mode 1b: Instagram Stories Feed -->
+        <section id="mode-ig-stories" class="mode-section" style="display: none;">
+          <div class="card">
+            <div class="card-header-with-badge">
+              <div class="card-title">Instagram Stories Feed</div>
+              <span class="badge" style="color: var(--accent-instagram); border-color: rgba(225,48,108,0.4);">Anonymous</span>
+            </div>
+            <p class="card-desc">Create a separate RSS feed for an Instagram account's stories (public or private accounts you follow). Stories are fetched anonymously without marking them as seen, and images/videos are cached locally on your host.</p>
+
+            <form id="form-ig-stories-add">
+              <div class="form-group">
+                <label for="remote-ig-stories-username">Instagram Username or URL</label>
+                <input type="text" id="remote-ig-stories-username" class="input-field" placeholder="@username or https://www.instagram.com/stories/username/" required spellcheck="false" />
+              </div>
+
+              <div class="form-group">
+                <label for="remote-ig-stories-alias">Feed Name (optional)</label>
+                <input type="text" id="remote-ig-stories-alias" class="input-field" placeholder="Leave blank for &quot;username (Stories)&quot;" spellcheck="false" />
+              </div>
+
+              <button type="submit" id="btn-submit-ig-stories" class="btn btn-primary btn-block">
+                <span>Create Stories Feed</span>
+                <span class="spinner" style="display: none;"></span>
+              </button>
+            </form>
+
+            <div id="ig-stories-builder-status" class="status-msg" style="display:none;"></div>
           </div>
         </section>
 

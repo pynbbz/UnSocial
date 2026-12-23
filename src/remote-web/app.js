@@ -364,6 +364,7 @@
       case 'reddit': return '🔥';
       case 'calendar': return '📅';
       case 'twitter': return '🐦';
+      case 'instagram-stories': return '⭕';
       case 'instagram': return '📷';
       case 'facebook': return '👥';
       case 'linkedin': return '💼';
@@ -384,6 +385,7 @@
       case 'linkedin': return 'LinkedIn';
       case 'custom': return 'Custom';
       case 'txt': return 'Text';
+      case 'instagram-stories':
       case 'instagram':
       default: return 'Instagram';
     }
@@ -434,7 +436,7 @@
     const customHasError = plat === 'custom' && Boolean(feed.lastError);
     const hasLoginData = Object.keys(cachedLogins).length > 0;
     const platformLoggedOut = customNeedsRelogin || (hasLoginData && (
-      (plat === 'instagram' && !cachedLogins.instagram) ||
+      ((plat === 'instagram' || plat === 'instagram-stories') && !cachedLogins.instagram) ||
       (plat === 'twitter' && !cachedLogins.twitter) ||
       (plat === 'facebook' && !cachedLogins.facebook) ||
       (plat === 'linkedin' && !cachedLogins.linkedin) ||
@@ -720,7 +722,7 @@
                 <div class="feed-handle">${plat === 'reddit' ? 'r/' : (plat === 'custom' || plat === 'calendar' || plat === 'txt') ? '' : '@'}${escapeHtml(usernameStr)}</div>
               </div>
             </div>
-            <span class="badge ${count > 0 ? 'badge-success' : ''}">${count} ${plat === 'calendar' ? 'events' : 'items'}</span>
+            <span class="badge ${count > 0 ? 'badge-success' : ''}">${count} ${plat === 'calendar' ? 'events' : (plat === 'instagram-stories' ? 'stories' : 'items')}</span>
           </div>
 
           <div class="feed-url-row">
@@ -730,7 +732,7 @@
 
           <div class="feed-item-meta">
             <span>Checked: ${escapeHtml(lastChecked)}</span>
-            <span>Type: ${escapeHtml(plat)}</span>
+            <span>Type: ${escapeHtml(plat === 'instagram-stories' ? 'IG Stories (Anonymous)' : plat)}</span>
             ${customStatusMeta}
             ${feed.filterKeywords && feed.filterKeywords.length > 0 ? `<span class="badge-filter" title="Excluded keywords: ${escapeHtml(currentKeywords)}">Filtered (${feed.filterKeywords.length})</span>` : ''}
           </div>
@@ -1098,6 +1100,63 @@
       spinner.style.display = 'none';
     }
   });
+
+  // ── Instagram Stories Builder Logic ───────────────────────────────────────
+  const formIgStoriesAdd = document.getElementById('form-ig-stories-add');
+  const igStoriesUserInput = document.getElementById('remote-ig-stories-username');
+  const igStoriesAliasInput = document.getElementById('remote-ig-stories-alias');
+  const igStoriesBuilderStatus = document.getElementById('ig-stories-builder-status');
+
+  if (formIgStoriesAdd) {
+    formIgStoriesAdd.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (igStoriesBuilderStatus) igStoriesBuilderStatus.style.display = 'none';
+
+      const rawUser = igStoriesUserInput ? igStoriesUserInput.value.trim() : '';
+      const alias = igStoriesAliasInput ? igStoriesAliasInput.value.trim() : '';
+      if (!rawUser) return;
+
+      const btn = document.getElementById('btn-submit-ig-stories');
+      const spanText = btn.querySelector('span:first-child');
+      const spinner = btn.querySelector('.spinner');
+
+      btn.disabled = true;
+      spanText.style.display = 'none';
+      spinner.style.display = 'inline-block';
+
+      try {
+        const res = await api('/api/feed/add', {
+          method: 'POST',
+          body: JSON.stringify({
+            platform: 'instagram-stories',
+            username: rawUser,
+            alias: alias || undefined,
+          }),
+        });
+
+        if (igStoriesUserInput) igStoriesUserInput.value = '';
+        if (igStoriesAliasInput) igStoriesAliasInput.value = '';
+        if (igStoriesBuilderStatus) {
+          igStoriesBuilderStatus.className = 'status-msg success';
+          igStoriesBuilderStatus.innerHTML = `✓ Stories feed generated! <br><code style="font-size:12px;word-break:break-all;">${escapeHtml(res.rssUrl || '')}</code>`;
+          igStoriesBuilderStatus.style.display = 'block';
+        }
+
+        showToast('Instagram Stories feed added!');
+        loadFeeds();
+      } catch (err) {
+        if (igStoriesBuilderStatus) {
+          igStoriesBuilderStatus.className = 'status-msg error';
+          igStoriesBuilderStatus.textContent = err.message;
+          igStoriesBuilderStatus.style.display = 'block';
+        }
+      } finally {
+        btn.disabled = false;
+        spanText.style.display = 'inline';
+        spinner.style.display = 'none';
+      }
+    });
+  }
 
   // ── Calendar Builder Logic ────────────────────────────────────────────────
   const formCalendarAdd = document.getElementById('form-calendar-add');

@@ -1611,6 +1611,49 @@ body {
   box-shadow: 0 0 0 1px #26A5E4;
 }
 
+.btn-ig-stories-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  border-color: rgba(225, 48, 108, 0.45);
+  color: #e1306c;
+  transition: all 0.15s ease;
+  white-space: nowrap;
+}
+
+.btn-ig-stories-trigger:hover {
+  background: rgba(225, 48, 108, 0.12);
+  border-color: #e1306c;
+  color: #f45b8f;
+}
+
+#ig-stories-modal .btn-reddit-submit {
+  background: linear-gradient(135deg, #f58529, #dd2a7b, #8134af);
+  border-color: #dd2a7b;
+  color: #ffffff;
+  box-shadow: 0 2px 8px rgba(221, 42, 123, 0.35);
+}
+
+#ig-stories-modal .btn-reddit-submit:hover {
+  filter: brightness(1.08);
+}
+
+#ig-stories-modal .reddit-input:focus {
+  border-color: #e1306c;
+  box-shadow: 0 0 0 1px #e1306c;
+}
+
+.feed-stories-badge {
+  background: rgba(225, 48, 108, 0.16) !important;
+  border-color: rgba(225, 48, 108, 0.4) !important;
+  color: #f472b6 !important;
+}
+
+.feed-avatar-stories {
+  box-shadow: 0 0 0 2px #dd2a7b, 0 0 0 3.5px rgba(245, 133, 41, 0.55);
+}
+
 .btn-calendar-trigger {
   display: inline-flex;
   align-items: center;

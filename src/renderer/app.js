@@ -152,15 +152,17 @@ let renderFeedsSeq = 0;
     updateTunnelUI(tState?.status || 'stopped', { skipRemoteWeb: true });
     updatePublicAccessIcon();
 
-    // Setup Reddit, Telegram, Calendar & Reconfigure modals
+    // Setup Reddit, Telegram, Calendar, IG Stories & Reconfigure modals
     setupRedditModal();
     setupTelegramModal();
     setupCalendarModal();
+    setupIgStoriesModal();
     setupReconfigureModal();
 
-    // Load Remote Web Access settings & check logins in parallel
+    // Load Remote Web Access settings, story retention settings & check logins in parallel
     await Promise.allSettled([
       updateRemoteWebUI(),
+      loadStoryRetentionSettings(),
       window.api.checkLogin(),
       window.api.checkTwitterLogin(),
       window.api.checkFacebookLogin(),
@@ -181,7 +183,15 @@ let renderFeedsSeq = 0;
 
 // ── Login Status Updates ────────────────────────────────────────────────
 
-window.api.onLoginStatus(({ platform, loggedIn }) => {
+window.api.onLoginStatus(({ platform, loggedIn, confirmed }) => {
+  const platformNames = {
+    instagram: 'Instagram',
+    twitter: 'Twitter / X',
+    facebook: 'Facebook',
+    linkedin: 'LinkedIn',
+    reddit: 'Reddit',
+    telegram: 'Telegram',
+  };
   if (platform === 'twitter') {
     twLoggedIn = loggedIn;
     updatePlatformLoginUI('twitter', loggedIn);
@@ -201,6 +211,10 @@ window.api.onLoginStatus(({ platform, loggedIn }) => {
   } else {
     igLoggedIn = loggedIn;
     updatePlatformLoginUI('instagram', loggedIn);
+  }
+  if (confirmed && loggedIn) {
+    const label = platformNames[platform] || 'Instagram';
+    toast(`${label} session verified — you are logged in!`, 'success');
   }
   // Re-render feeds so logged-out platforms show red background
   if (!isInitializing) {
@@ -651,6 +665,7 @@ btnPublicAccess.addEventListener('click', (e) => {
   e.stopPropagation();
   publicAccessOpen = true;
   publicAccessOverlay.style.display = '';
+  loadStoryRetentionSettings();
 });
 
 btnCloseOverlay.addEventListener('click', () => {
@@ -1267,7 +1282,7 @@ function getFeedIssueInfo(feed) {
   const isPrivateTgFeed = platform === 'telegram' && Boolean(feed.isPrivate || String(feed.username || '').startsWith('c/') || String(feed.username || '').startsWith('invite/'));
   const customNeedsRelogin = platform === 'custom' && Boolean(feed.loginError || feed.loginPaused || (feed.usesLogin && feed.loggedIn === false));
   const customHasError = platform === 'custom' && Boolean(feed.lastError);
-  const platformLoggedOut = (platform === 'instagram' && !igLoggedIn) ||
+  const platformLoggedOut = ((platform === 'instagram' || platform === 'instagram-stories') && !igLoggedIn) ||
                             (platform === 'twitter' && !twLoggedIn) ||
                             (platform === 'facebook' && !fbLoggedIn) ||
                             (platform === 'linkedin' && !liLoggedIn) ||
@@ -1506,7 +1521,8 @@ function buildFeedCard(feed, precomputedIssueInfo = null) {
                           platform === 'facebook' ? (isGroup ? 'FB Group' : isEvent ? 'FB Event' : 'Facebook') :
                           platform === 'linkedin' ? 'LinkedIn' :
                           platform === 'txt' ? 'Text' :
-                          platform === 'custom' ? 'Custom' : 'Instagram';
+                          platform === 'custom' ? 'Custom' :
+                          platform === 'instagram-stories' ? 'IG Stories' : 'Instagram';
     const feedKey = feed.feedKey || usernameStr.replace(/\//g, '-');
     const domFeedId = `${platform}-${feedKey}`.replace(/[^a-zA-Z0-9_-]/g, '_');
     const tokenSuffix = tokenQueryString('?');
@@ -1527,6 +1543,7 @@ function buildFeedCard(feed, precomputedIssueInfo = null) {
           : `<span class="feed-tag-badge feed-custom-login-badge is-public" title="No login credentials tracked. Click to open setup & login, or right-click for options.">🔓 No Login</span>`
       : '';
     const badgesHtml = [
+      platform === 'instagram-stories' ? '<span class="feed-tag-badge feed-stories-badge" title="Anonymous Instagram Stories feed — media cached locally without marking stories as seen">⭕ Stories</span>' : '',
       isPrivateTgFeed ? '<span class="feed-tag-badge" title="Private Telegram channel (uses authenticated Telegram session)">🔒 Private</span>' : '',
       customLoginBadgeHtml,
       (platform === 'reddit' && feed.directExternalLink) ? '<span class="feed-tag-badge" title="Direct Media Link active (primary RSS link opens external video directly)">▶ Direct Video</span>' : '',
@@ -1547,7 +1564,7 @@ function buildFeedCard(feed, precomputedIssueInfo = null) {
 
     card.innerHTML = `
       <div class="feed-card-header">
-        <div class="feed-avatar">
+        <div class="feed-avatar${platform === 'instagram-stories' ? ' feed-avatar-stories' : ''}">
           <img src="${escapeHtml(platformLogo)}" alt="${escapeHtml(platformLabel)}" data-fallback="${platform === 'custom' ? escapeHtml(customFallbackLogo) : ''}" onerror="if(this.dataset.fallback && this.src !== this.dataset.fallback){this.src=this.dataset.fallback;return;}this.style.display='none';this.nextElementSibling.style.display=''">
           <span style="display:none">${avatarFallbackChar}</span>
         </div>
@@ -1568,12 +1585,12 @@ function buildFeedCard(feed, precomputedIssueInfo = null) {
       </div>
       <div class="feed-card-body">
         <div class="feed-meta feed-meta-stats">
-          <span>${feed.postCount || 0} ${platform === 'calendar' ? 'events' : 'posts'}</span>
+          <span>${feed.postCount || 0} ${platform === 'calendar' ? 'events' : (platform === 'instagram-stories' ? 'stories' : 'posts')}</span>
           <span class="feed-meta-dot" aria-hidden="true">·</span>
           <span>Updated ${escapeHtml(timeAgo)}</span>
         </div>
         <div class="feed-meta feed-meta-latest">
-          <span>Latest post ${escapeHtml(formatTimeAgo(feed.latestPostDate))}</span>
+          <span>Latest ${platform === 'instagram-stories' ? 'story' : 'post'} ${escapeHtml(formatTimeAgo(feed.latestPostDate))}</span>
         </div>
         ${(platform === 'custom' && (customNeedsRelogin || customHasError)) ? `
         <div class="feed-custom-error-banner">
@@ -3253,7 +3270,8 @@ function openReconfigureModal(feed) {
   const platLabel = plat === 'twitter' ? 'Twitter / X' :
     plat === 'facebook' ? 'Facebook' :
     plat === 'linkedin' ? 'LinkedIn' :
-    plat === 'txt' ? 'Text (.txt)' : 'Instagram';
+    plat === 'txt' ? 'Text (.txt)' :
+    plat === 'instagram-stories' ? 'Instagram Stories' : 'Instagram';
 
   if (reconfigureModalTitle) {
     reconfigureModalTitle.textContent = `Reconfigure ${platLabel} Feed`;
@@ -3364,6 +3382,193 @@ function setupReconfigureModal() {
     if (e.key === 'Enter') {
       e.preventDefault();
       submitReconfigure();
+    }
+  });
+}
+
+// ── Instagram Stories Modal & Retention Settings ────────────────────────
+
+function formatBytes(bytes) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function updateStoryStorageSummaryUI(stats) {
+  if (!stats) return;
+  const days = stats.retentionDays ?? 7;
+  const input = $('#story-retention-days-input');
+  if (input) {
+    input.value = String(days);
+    input.disabled = Boolean(stats.envOverride);
+  }
+  const envNote = $('#story-retention-env-note');
+  if (envNote) envNote.style.display = stats.envOverride ? '' : 'none';
+
+  const summary = $('#story-storage-summary');
+  if (summary) {
+    const fileLabel = `${stats.fileCount || 0} file${(stats.fileCount || 0) === 1 ? '' : 's'} · ${formatBytes(stats.totalBytes || 0)}`;
+    summary.textContent = `${days}d · ${fileLabel}`;
+  }
+
+  const modalRetentionLabel = $('#ig-stories-retention-label');
+  if (modalRetentionLabel) {
+    modalRetentionLabel.textContent = `${days} day${days === 1 ? '' : 's'}`;
+  }
+}
+
+async function loadStoryRetentionSettings() {
+  if (!window.api.getStoryRetentionSettings) return;
+  try {
+    const stats = await window.api.getStoryRetentionSettings();
+    updateStoryStorageSummaryUI(stats);
+  } catch (err) {
+    console.warn('Failed to load story retention settings:', err);
+  }
+}
+
+const btnSaveStoryRetention = $('#btn-save-story-retention');
+if (btnSaveStoryRetention) {
+  btnSaveStoryRetention.addEventListener('click', async () => {
+    const input = $('#story-retention-days-input');
+    const days = Number(input ? input.value : 7);
+    if (!Number.isFinite(days) || days < 1 || days > 365) {
+      toast('Retention days must be between 1 and 365', 'error');
+      return;
+    }
+    btnSaveStoryRetention.disabled = true;
+    try {
+      const res = await window.api.setStoryRetentionSettings(days);
+      updateStoryStorageSummaryUI(res);
+      const freedNote = res.deletedFiles > 0 ? ` (removed ${res.deletedFiles} expired file(s))` : '';
+      toast(`Story media retention saved: ${res.retentionDays} day(s)${freedNote}`, 'success');
+    } catch (err) {
+      toast(err.message || 'Failed to save story retention setting', 'error');
+    } finally {
+      btnSaveStoryRetention.disabled = false;
+    }
+  });
+}
+
+const btnCleanupStoryMedia = $('#btn-cleanup-story-media');
+if (btnCleanupStoryMedia) {
+  btnCleanupStoryMedia.addEventListener('click', async () => {
+    btnCleanupStoryMedia.disabled = true;
+    try {
+      const res = await window.api.cleanupStoryMedia();
+      updateStoryStorageSummaryUI(res);
+      if (res.deletedFiles > 0) {
+        toast(`Cleaned up ${res.deletedFiles} expired story file(s), freed ${formatBytes(res.freedBytes)}`, 'success');
+      } else {
+        toast('No expired story media to remove', 'info');
+      }
+    } catch (err) {
+      toast(err.message || 'Failed to clean up story media', 'error');
+    } finally {
+      btnCleanupStoryMedia.disabled = false;
+    }
+  });
+}
+
+function setupIgStoriesModal() {
+  const modal = $('#ig-stories-modal');
+  const openBtn = $('#btn-open-ig-stories-modal');
+  const closeBtn = $('#btn-close-ig-stories-modal');
+  const cancelBtn = $('#btn-cancel-ig-stories-modal');
+  const submitBtn = $('#btn-submit-ig-stories-modal');
+  const usernameInput = $('#ig-stories-username-input');
+  const aliasInput = $('#ig-stories-alias-input');
+  const errorEl = $('#ig-stories-modal-error');
+
+  if (!modal || !openBtn) return;
+
+  const openModal = () => {
+    if (errorEl) {
+      errorEl.style.display = 'none';
+      errorEl.textContent = '';
+    }
+    if (usernameInput) usernameInput.value = '';
+    if (aliasInput) aliasInput.value = '';
+    modal.style.display = 'flex';
+    loadStoryRetentionSettings();
+    setTimeout(() => usernameInput?.focus(), 60);
+  };
+
+  const closeModal = () => {
+    modal.style.display = 'none';
+  };
+
+  openBtn.addEventListener('click', openModal);
+  closeBtn?.addEventListener('click', closeModal);
+  cancelBtn?.addEventListener('click', closeModal);
+  modal.addEventListener('click', (e) => {
+    if (e.target === modal) closeModal();
+  });
+
+  const submitStoriesFeed = async () => {
+    if (errorEl) {
+      errorEl.style.display = 'none';
+      errorEl.textContent = '';
+    }
+    const rawUser = usernameInput ? usernameInput.value.trim() : '';
+    const alias = aliasInput ? aliasInput.value.trim() : '';
+    if (!rawUser) {
+      if (errorEl) {
+        errorEl.textContent = 'Please enter an Instagram username or profile/story URL.';
+        errorEl.style.display = 'block';
+      }
+      usernameInput?.focus();
+      return;
+    }
+
+    submitBtn.disabled = true;
+    const spinner = submitBtn.querySelector('.btn-spinner');
+    const textSpan = submitBtn.querySelector('.btn-text');
+    if (spinner) spinner.style.display = 'inline-block';
+    if (textSpan) textSpan.textContent = 'Fetching Stories…';
+
+    try {
+      const entry = await window.api.addFeed({
+        platform: 'instagram-stories',
+        username: rawUser,
+        alias: alias || undefined,
+      });
+      closeModal();
+      await renderFeeds();
+      const count = entry?.postCount || 0;
+      toast(
+        count > 0
+          ? `Added IG Stories feed for @${entry.username} (${count} story item${count === 1 ? '' : 's'})`
+          : `Added IG Stories feed for @${entry.username} (no active stories right now — will archive new ones automatically)`,
+        'success'
+      );
+    } catch (err) {
+      const msg = err?.message || 'Failed to add Instagram Stories feed.';
+      if (errorEl) {
+        errorEl.textContent = msg;
+        errorEl.style.display = 'block';
+      }
+      toast(msg, 'error');
+    } finally {
+      submitBtn.disabled = false;
+      if (spinner) spinner.style.display = 'none';
+      if (textSpan) textSpan.textContent = 'Add Stories Feed';
+    }
+  };
+
+  submitBtn?.addEventListener('click', submitStoriesFeed);
+  usernameInput?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      submitStoriesFeed();
+    }
+  });
+  aliasInput?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      submitStoriesFeed();
     }
   });
 }

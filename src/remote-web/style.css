@@ -1044,7 +1044,8 @@ body {
 
 .feed-platform-icon.reddit { color: var(--accent-reddit); }
 .feed-platform-icon.twitter { color: var(--accent-twitter); }
-.feed-platform-icon.instagram { color: var(--accent-instagram); }
+.feed-platform-icon.instagram,
+.feed-platform-icon.instagram-stories { color: var(--accent-instagram); }
 .feed-platform-icon.facebook { color: var(--accent-facebook); }
 .feed-platform-icon.linkedin { color: var(--accent-linkedin); }
 .feed-platform-icon.custom { color: var(--accent-green); }

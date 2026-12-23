@@ -4,6 +4,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { getFeedDir } = require('./rss-generator');
 const { resolveFeedBaseUrl } = require('./feed-url-base');
+const { getStoryMediaRootDir, getMimeForFilename } = require('./story-storage');
 const {
   startRemoteWizard,
   clickRemoteWizard,
@@ -277,7 +278,56 @@ function startFeedServer(store, bridge = {}) {
     return res.status(204).end();
   });
 
+  // ── Local Story Media Endpoint (Images & Videos) ───────────────────────────
+  // Mounted on BOTH /feed/media/stories/:username/:filename (localhost, LAN, Cloudflare)
+  // and /media/stories/:username/:filename (Tailscale Funnel strips the /feed prefix).
+  const storyMediaHandler = (req, res, next) => {
+    const expectedToken = store.get('feedToken');
+    if (expectedToken && !isValidFeedToken(req, expectedToken)) {
+      return res.status(401).json({ error: 'Unauthorized — valid token required' });
+    }
+
+    const rawUser = String(req.params.username || '');
+    const rawFile = String(req.params.filename || '');
+
+    if (
+      !rawUser ||
+      !rawFile ||
+      rawUser.includes('/') || rawUser.includes('\\') || rawUser.includes('..') || rawUser.includes('\0') ||
+      rawFile.includes('/') || rawFile.includes('\\') || rawFile.includes('..') || rawFile.includes('\0') ||
+      rawFile === 'stories.json' ||
+      rawFile.startsWith('.')
+    ) {
+      return res.status(400).json({ error: 'Invalid media identifier' });
+    }
+
+    const mediaRoot = path.resolve(getStoryMediaRootDir());
+    const relPath = path.join(rawUser, rawFile);
+    const resolvedPath = path.resolve(mediaRoot, relPath);
+
+    if (!resolvedPath.startsWith(mediaRoot + path.sep)) {
+      return res.status(400).json({ error: 'Invalid media path' });
+    }
+
+    const mime = getMimeForFilename(rawFile);
+    res.set('Content-Type', mime);
+    res.set('Cache-Control', expectedToken ? 'private, max-age=3600' : 'public, max-age=3600');
+    res.sendFile(relPath, { root: mediaRoot }, (err) => {
+      if (err && !res.headersSent) {
+        if (err.code === 'ENOENT') {
+          return res.status(404).type('text/plain').send('Media not found or expired');
+        }
+        return next(err);
+      }
+    });
+  };
+
+  app.get('/feed/media/stories/:username/:filename', storyMediaHandler);
+  app.get('/media/stories/:username/:filename', storyMediaHandler);
+
   // ── Public RSS Feed Endpoint ───────────────────────────────────────────────
+  const STORY_MEDIA_URL_RE = /https?:\/\/[^"'<\s]+(\/feed\/media\/stories\/[a-zA-Z0-9._%+-]+\/[a-zA-Z0-9._%+-]+)(?:\?token=[^"'<\s&]*)?/g;
+
   const feedHandler = (req, res, next) => {
     const expectedToken = store.get('feedToken');
     if (expectedToken && !isValidFeedToken(req, expectedToken)) {
@@ -314,13 +364,22 @@ function startFeedServer(store, bridge = {}) {
       format === 'atom' ? 'application/atom+xml' : 'application/rss+xml';
     res.set('Content-Type', `${contentType}; charset=utf-8`);
     res.set('Cache-Control', expectedToken ? 'private, max-age=60' : 'public, max-age=60');
-    res.sendFile(fileName, { root: feedDir }, (err) => {
-      if (err && !res.headersSent) {
-        if (err.code === 'ENOENT') {
-          return res.status(404).type('text/plain').send('Feed not found');
-        }
-        return next(err);
+
+    fs.promises.readFile(resolvedPath, 'utf-8').then((xml) => {
+      if (xml.includes('/feed/media/stories/')) {
+        const fwdHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+        const proto = isRequestHttps(req) ? 'https' : 'http';
+        const origin = fwdHost ? `${proto}://${fwdHost}` : resolveFeedBaseUrl(store);
+        const tokenSuffix = expectedToken ? `?token=${encodeURIComponent(expectedToken)}` : '';
+        xml = xml.replace(STORY_MEDIA_URL_RE, `${origin}$1${tokenSuffix}`);
       }
+      res.send(xml);
+    }).catch((err) => {
+      if (res.headersSent) return;
+      if (err && err.code === 'ENOENT') {
+        return res.status(404).type('text/plain').send('Feed not found');
+      }
+      return next(err);
     });
   };
 
@@ -329,6 +388,7 @@ function startFeedServer(store, bridge = {}) {
   const RESERVED_ROOT_SEGMENTS = new Set([
     'feeds.json',
     'remote',
+    'media',
     'search_engines',
     'search_engine',
     'engines',

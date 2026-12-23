@@ -83,6 +83,11 @@ contextBridge.exposeInMainWorld('api', {
   setFeedPublicBaseUrl: (url) => ipcRenderer.invoke('set-feed-public-base-url', url),
   getResolvedFeedBaseUrl: () => ipcRenderer.invoke('get-resolved-feed-base-url'),
 
+  // Instagram Stories Retention & Storage
+  getStoryRetentionSettings: () => ipcRenderer.invoke('get-story-retention-settings'),
+  setStoryRetentionSettings: (days) => ipcRenderer.invoke('set-story-retention-settings', days),
+  cleanupStoryMedia: () => ipcRenderer.invoke('cleanup-story-media'),
+
   // Remote Web Access
   getRemoteAuthSettings: () => ipcRenderer.invoke('get-remote-auth-settings'),
   setRemoteAuthSettings: (settings) => ipcRenderer.invoke('set-remote-auth-settings', settings),

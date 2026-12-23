@@ -107,6 +107,12 @@ function getPlatformMeta(platform, username, profileData, twitterHandle) {
         favicon: 'https://cdn-icons-png.flaticon.com/512/2693/2693507.png',
         label: profileData.calendarProviderLabel || 'Calendar',
       };
+    case 'instagram-stories':
+      return {
+        siteUrl: `https://www.instagram.com/stories/${username}/`,
+        favicon: 'https://www.instagram.com/static/images/ico/favicon-192.png/68d99ba29cc8.png',
+        label: 'Instagram Stories',
+      };
     case 'instagram':
     default:
       return {
@@ -167,6 +173,17 @@ async function generateFeed(username, profileData, store, platform) {
   const meta = getPlatformMeta(platform, username, profileData, twitterHandle);
   const siteUrl = meta.siteUrl;
   const feedBase = resolveFeedBaseUrl(store);
+  const feedToken = (store && typeof store.get === 'function') ? (store.get('feedToken') || '') : '';
+  const mediaTokenSuffix = feedToken ? `?token=${encodeURIComponent(feedToken)}` : '';
+  const resolveStoryOrRemoteUrl = (rawUrl) => {
+    if (!rawUrl || typeof rawUrl !== 'string') return '';
+    const trimmed = rawUrl.trim();
+    if (!trimmed) return '';
+    if (trimmed.startsWith('/feed/media/')) {
+      return `${feedBase}${trimmed}${mediaTokenSuffix}`;
+    }
+    return sanitizeSafeUrl(trimmed);
+  };
   const feedKey = sanitizeFeedKey(profileData.feedKey || username);
   const selfUrl = `${feedBase}/feed/${encodeURIComponent(feedKey)}`;
 
@@ -289,18 +306,21 @@ async function generateFeed(username, profileData, store, platform) {
     },
   });
 
-  const maxItems = platform === 'calendar' ? 50 : 25;
+  const maxItems = platform === 'instagram-stories' ? 200 : (platform === 'calendar' ? 50 : 25);
   const itemLimit = Math.min(preparedPosts.length, maxItems);
   for (let i = 0; i < itemLimit; i++) {
     const { post, rawCaption, isAiGuess, displayCaption, title, tsMs } = preparedPosts[i];
-    const altText = isAiGuess ? escapeHtml(rawCaption) : 'Post image';
+    const altText = isAiGuess ? escapeHtml(rawCaption) : (post.accessibilityCaption ? escapeHtml(post.accessibilityCaption) : 'Post image');
     const mediaList = Array.isArray(post.media) ? post.media : null;
-    let postImg =
+    const rawPostImg =
+      post.localImagePath ||
       post.imageUrl ||
       post.displayUrl ||
       (Array.isArray(post.images) && post.images[0]) ||
       (mediaList && mediaList.find((m) => m && m.type === 'image')?.url);
-    const postVid = post.videoUrl || (mediaList && mediaList.find((m) => m && m.type === 'video')?.url);
+    let postImg = platform === 'instagram-stories' ? resolveStoryOrRemoteUrl(rawPostImg) : rawPostImg;
+    const rawPostVid = post.localVideoPath || post.videoUrl || (mediaList && mediaList.find((m) => m && m.type === 'video')?.url);
+    const postVid = platform === 'instagram-stories' ? resolveStoryOrRemoteUrl(rawPostVid) : rawPostVid;
     const postAud = post.audioUrl || (mediaList && mediaList.find((m) => m && m.type === 'audio')?.url);
     const isVideo = Boolean(post.isVideo || postVid);
     const isAudio = Boolean(post.isAudio || postAud);
@@ -317,7 +337,7 @@ async function generateFeed(username, profileData, store, platform) {
     const commentsNum = Number(rawComments);
     const formattedLikes = Number.isFinite(likesNum) ? likesNum.toLocaleString() : escapeHtml(rawLikes);
     const formattedComments = Number.isFinite(commentsNum) ? commentsNum.toLocaleString() : escapeHtml(rawComments);
-    const statsHtml = `<p><small>${authorLine}${platform === 'reddit' ? '🔺' : '❤️'} ${formattedLikes} · 💬 ${formattedComments}</small></p>`;
+    let statsHtml = `<p><small>${authorLine}${platform === 'reddit' ? '🔺' : '❤️'} ${formattedLikes} · 💬 ${formattedComments}</small></p>`;
 
     const safePermalink = sanitizeSafeUrl(post.permalink);
     const safeExternalUrl = sanitizeSafeUrl(post.externalUrl);
@@ -325,7 +345,9 @@ async function generateFeed(username, profileData, store, platform) {
     const primaryLink = isDirectExternal ? safeExternalUrl : (safePermalink || siteUrl || selfUrl);
     const primaryId = (platform === 'calendar' && post.id)
       ? cleanXmlText(post.id)
-      : (safePermalink || `${siteUrl || selfUrl}#${post.id || i}`);
+      : (platform === 'instagram-stories' && post.id)
+        ? cleanXmlText(safePermalink || `ig-story:${username}:${post.id}`)
+        : (safePermalink || `${siteUrl || selfUrl}#${post.id || i}`);
 
     const ytId = extractYouTubeId(safeExternalUrl || post.contentHref);
 
@@ -337,11 +359,56 @@ async function generateFeed(username, profileData, store, platform) {
         .map((imgUrl) => `<p><img src="${escapeHtml(imgUrl)}" alt="${altText}" style="max-width:100%;" /></p>`)
         .join('');
     } else if (postImg && sanitizeSafeUrl(postImg)) {
-      imageHtml = `<p><img src="${escapeHtml(sanitizeSafeUrl(postImg))}" alt="${altText}" style="max-width:100%;" /></p>`;
+      // For video stories with a local/remote video player, use the image as <video poster="...">
+      // instead of rendering a duplicate full-size image above the video player.
+      if (!(platform === 'instagram-stories' && isVideo && postVid && sanitizeSafeUrl(postVid))) {
+        imageHtml = `<p><img src="${escapeHtml(sanitizeSafeUrl(postImg))}" alt="${altText}" style="max-width:100%;" /></p>`;
+      }
     }
-    let videoHtml = isVideo && postVid && sanitizeSafeUrl(postVid)
-      ? `<p><video src="${escapeHtml(sanitizeSafeUrl(postVid))}" controls style="max-width:100%;"></video></p>`
-      : '';
+    let videoHtml = '';
+    if (isVideo && postVid && sanitizeSafeUrl(postVid)) {
+      const safeVid = sanitizeSafeUrl(postVid);
+      const safePoster = postImg && sanitizeSafeUrl(postImg) ? sanitizeSafeUrl(postImg) : '';
+      if (platform === 'instagram-stories') {
+        const durLabel = post.videoDuration ? ` (${escapeHtml(post.videoDuration)}s)` : '';
+        videoHtml = `<p><video src="${escapeHtml(safeVid)}"${safePoster ? ` poster="${escapeHtml(safePoster)}"` : ''} controls playsinline preload="metadata" style="max-width:100%; border-radius:8px;"></video></p><p>🎬 <a href="${escapeHtml(safeVid)}" target="_blank" rel="noopener"><strong>Open Story Video${durLabel}</strong></a></p>`;
+      } else {
+        videoHtml = `<p><video src="${escapeHtml(safeVid)}" controls style="max-width:100%;"></video></p>`;
+      }
+    }
+
+    let storyMetaHtml = '';
+    if (platform === 'instagram-stories') {
+      const durLabel = post.videoDuration ? ` (${post.videoDuration}s)` : '';
+      const metaParts = [isVideo ? `🎬 Video Story${durLabel}` : '📸 Photo Story'];
+      if (post.stickers && typeof post.stickers === 'object') {
+        if (Array.isArray(post.stickers.locations) && post.stickers.locations.length > 0) {
+          metaParts.push(`📍 ${post.stickers.locations.join(', ')}`);
+        }
+        if (post.stickers.music) {
+          metaParts.push(`🎵 ${post.stickers.music}`);
+        }
+        if (Array.isArray(post.stickers.mentions) && post.stickers.mentions.length > 0) {
+          metaParts.push(post.stickers.mentions.map((m) => `@${m}`).join(' '));
+        }
+        if (Array.isArray(post.stickers.hashtags) && post.stickers.hashtags.length > 0) {
+          metaParts.push(post.stickers.hashtags.map((h) => `#${h}`).join(' '));
+        }
+      }
+      statsHtml = `<p><small>${escapeHtml(metaParts.join(' · '))}</small></p>`;
+
+      if (Array.isArray(post.storyLinks) && post.storyLinks.length > 0) {
+        storyMetaHtml = post.storyLinks
+          .map((l) => {
+            const u = sanitizeSafeUrl(l && l.url);
+            if (!u) return '';
+            const lbl = (l.title && String(l.title).trim()) || u;
+            return `<p>🔗 <a href="${escapeHtml(u)}" target="_blank" rel="noopener">${escapeHtml(lbl)}</a></p>`;
+          })
+          .filter(Boolean)
+          .join('');
+      }
+    }
     const audioHtml = isAudio && postAud && sanitizeSafeUrl(postAud)
       ? `<p><audio src="${escapeHtml(sanitizeSafeUrl(postAud))}" controls style="width:100%;"></audio></p>`
       : '';
@@ -387,7 +454,7 @@ ${discussionHtml}
 ${discussionHtml}
 `;
       }
-    } else {
+    } else if (platform !== 'instagram-stories') {
       const extUrl = safeExternalUrl && safeExternalUrl !== safePermalink ? safeExternalUrl : null;
       if (extUrl) {
         externalMediaHtml = `<p><a href="${escapeHtml(extUrl)}" target="_blank" rel="noopener">🔗 View Source Article</a></p>`;
@@ -396,17 +463,17 @@ ${discussionHtml}
 
     const itemContent = (platform === 'calendar' && post.contentHtml)
       ? cleanXmlText(post.contentHtml)
-      : `${imageHtml}${videoHtml}${audioHtml}${telegramMediaActionHtml}${externalMediaHtml}${captionHtml}${statsHtml}`;
+      : `${imageHtml}${videoHtml}${audioHtml}${telegramMediaActionHtml}${storyMetaHtml}${externalMediaHtml}${captionHtml}${statsHtml}`;
 
     const safePostImg = sanitizeSafeUrl(postImg) || undefined;
-    feed.addItem({
+    const safePostVid = sanitizeSafeUrl(postVid) || undefined;
+    const feedItem = {
       title,
       id: primaryId,
       link: primaryLink,
       description: truncate(displayCaption || title, 300),
       content: itemContent,
       date: Number.isFinite(tsMs) ? new Date(tsMs) : feedUpdated,
-      image: safePostImg,
       author: [
         {
           name: cleanAuthor
@@ -417,7 +484,27 @@ ${discussionHtml}
             : (siteUrl || selfUrl),
         },
       ],
-    });
+    };
+
+    if (platform === 'instagram-stories') {
+      if (isVideo && safePostVid) {
+        feedItem.video = {
+          url: safePostVid,
+          type: post.localVideoMime || 'video/mp4',
+          length: Number(post.localVideoSize) || 0,
+        };
+      } else if (safePostImg) {
+        feedItem.image = {
+          url: safePostImg,
+          type: post.localImageMime || 'image/jpeg',
+          length: Number(post.localImageSize) || 0,
+        };
+      }
+    } else {
+      feedItem.image = safePostImg;
+    }
+
+    feed.addItem(feedItem);
   }
 
   // Write both RSS 2.0 and Atom atomically
