@@ -1234,18 +1234,159 @@ function truncate(str, max) {
   return str.length > max ? str.slice(0, max - 1) + '…' : str;
 }
 
-// ── Add Feed ────────────────────────────────────────────────────────────
+// ── Unified Smart URL Detection & Add Feed Routing ──────────────────────
+
+const addUrlBadge = $('#add-url-badge');
+
+function detectAddUrlIntent(rawInput) {
+  const trimmed = String(rawInput || '').trim();
+  if (!trimmed) return null;
+  const noTrail = trimmed.replace(/\/+$/, '');
+
+  // 1. Facebook
+  if (/^(?:https?:\/\/)?(?:(?:www|m|mobile)\.)?facebook\.com(?:\/|$)/i.test(noTrail)) {
+    return { type: 'direct', platform: 'facebook', label: 'Facebook' };
+  }
+
+  // 2. Twitter / X
+  if (/^(?:https?:\/\/)?(?:(?:www|mobile)\.)?(?:x|twitter)\.com(?:\/|$)/i.test(noTrail)) {
+    return { type: 'direct', platform: 'twitter', label: 'Twitter / X' };
+  }
+
+  // 3. LinkedIn
+  if (/^(?:https?:\/\/)?(?:www\.)?linkedin\.com(?:\/|$)/i.test(noTrail)) {
+    return { type: 'direct', platform: 'linkedin', label: 'LinkedIn' };
+  }
+
+  // 4. Instagram Stories URL or shorthand
+  const igStoriesUrl = noTrail.match(
+    /^(?:https?:\/\/)?(?:(?:www|m)\.)?instagram\.com\/stories\/([a-zA-Z0-9._]+)(?:\/[0-9]+)?(?:[?#].*)?$/i
+  );
+  if (igStoriesUrl && !['highlights', 'tags', 'locations', 'login', 'accounts'].includes(igStoriesUrl[1].toLowerCase())) {
+    return { type: 'instagram', mode: 'stories', username: igStoriesUrl[1], label: 'Instagram Stories' };
+  }
+  const igStoriesPrefix = noTrail.match(/^(?:ig-?stories|stories)\s*:\s*@?([a-zA-Z0-9._]{1,30})$/i);
+  if (igStoriesPrefix) {
+    return { type: 'instagram', mode: 'stories', username: igStoriesPrefix[1], label: 'Instagram Stories' };
+  }
+  const igStoriesSuffix = noTrail.match(/^@([a-zA-Z0-9._]{1,30})\/stories$/i);
+  if (igStoriesSuffix) {
+    return { type: 'instagram', mode: 'stories', username: igStoriesSuffix[1], label: 'Instagram Stories' };
+  }
+
+  // 5. Instagram profile URL
+  const igProfileUrl = noTrail.match(
+    /^(?:https?:\/\/)?(?:(?:www|m)\.)?instagram\.com\/([a-zA-Z0-9._]+)(?:[/?#].*)?$/i
+  );
+  if (igProfileUrl && !['stories', 'explore', 'direct', 'accounts', 'reels', 'p', 'reel', 'tv'].includes(igProfileUrl[1].toLowerCase())) {
+    return { type: 'instagram', mode: 'posts', username: igProfileUrl[1], label: 'Instagram' };
+  }
+  if (/^(?:https?:\/\/)?(?:(?:www|m)\.)?instagram\.com\/?$/i.test(noTrail)) {
+    return { type: 'instagram', mode: 'posts', username: '', label: 'Instagram' };
+  }
+
+  // 6. .txt changelog URL
+  if (/^https?:\/\/[^?#]+\.txt(?:[?#].*)?$/i.test(trimmed)) {
+    return { type: 'direct', platform: 'txt', label: 'Text Changelog' };
+  }
+
+  // 7. Telegram URL or shorthand
+  if (
+    /^(?:https?:\/\/)?(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog|web\.telegram\.org)(?:\/|#|$)/i.test(noTrail) ||
+    /^tg:/i.test(noTrail)
+  ) {
+    return { type: 'telegram', label: 'Telegram' };
+  }
+
+  // 8. Reddit URL or shorthand
+  if (
+    /^(?:https?:\/\/)?(?:[a-zA-Z0-9-]+\.)?reddit\.com(?:\/|$)/i.test(noTrail) ||
+    /^\/?(?:r|u|user)\/[a-zA-Z0-9_+]*/i.test(noTrail)
+  ) {
+    return { type: 'reddit', label: 'Reddit' };
+  }
+
+  // 9. Calendar URL (.ics, webcal://, Google Calendar, Outlook Calendar, local .ics file)
+  if (
+    /^webcals?:\/\//i.test(trimmed) ||
+    /^calendar:/i.test(trimmed) ||
+    /\.ics(?:[?#].*)?$/i.test(trimmed) ||
+    /^(?:https?:\/\/)?calendar\.google\.com(?:\/|$)/i.test(noTrail) ||
+    /^(?:https?:\/\/)?outlook\.(?:live|office365|office)\.com\/owa\/calendar(?:\/|$)/i.test(noTrail) ||
+    /@(?:group(?:\.v)?|import)\.calendar\.google\.com$/i.test(noTrail) ||
+    /^(?:file:\/\/|\/|[a-zA-Z]:[\\/]).*\.ics$/i.test(trimmed)
+  ) {
+    return { type: 'calendar', label: 'Calendar' };
+  }
+
+  // 10. Bare @username or username -> Instagram
+  const bare = noTrail.replace(/^@/, '');
+  if (/^[a-zA-Z0-9._]{1,30}$/.test(bare) && !bare.includes('..') && !/^[a-zA-Z0-9-]+\.(?:com|org|net|io|co|dev|app|ai|gov|edu|me|tv|gg|news|blog)$/i.test(bare)) {
+    return { type: 'instagram', mode: 'posts', username: bare, label: 'Instagram' };
+  }
+
+  // 11. Any other website URL -> Custom Website
+  if (/^https?:\/\/.+/i.test(trimmed) || /^[a-zA-Z0-9][-a-zA-Z0-9]*\.[a-zA-Z]{2,}(?:\/.*)?$/i.test(trimmed)) {
+    return { type: 'custom', label: 'Custom Website' };
+  }
+
+  return null;
+}
+
+function updateDetectedUrlBadge() {
+  if (!addUrlBadge || !inputUrl) return;
+  const intent = detectAddUrlIntent(inputUrl.value);
+  if (!intent) {
+    addUrlBadge.style.display = 'none';
+    addUrlBadge.textContent = '';
+    addUrlBadge.removeAttribute('data-kind');
+    return;
+  }
+  const kind = intent.type === 'direct' ? intent.platform : intent.type;
+  addUrlBadge.textContent = intent.label;
+  addUrlBadge.setAttribute('data-kind', kind);
+  addUrlBadge.style.display = 'inline-flex';
+}
+
+inputUrl?.addEventListener('input', updateDetectedUrlBadge);
 
 async function addFeed() {
   const url = inputUrl.value.trim();
   if (!url) return;
 
   addError.textContent = '';
+
+  const intent = detectAddUrlIntent(url);
+  if (intent) {
+    if (intent.type === 'instagram') {
+      openInstagramModal(intent.username, intent.mode);
+      return;
+    }
+    if (intent.type === 'reddit') {
+      openRedditModal(url);
+      return;
+    }
+    if (intent.type === 'telegram') {
+      openTelegramModal(null, url);
+      return;
+    }
+    if (intent.type === 'calendar') {
+      openCalendarModal(null, url);
+      return;
+    }
+  }
+
+  const normalizedUrl =
+    intent && intent.type === 'custom' && !/^https?:\/\//i.test(url)
+      ? `https://${url}`
+      : url;
+
   setBtnLoading(btnAdd, true);
 
   try {
-    await window.api.addFeed(url);
+    await window.api.addFeed(normalizedUrl);
     inputUrl.value = '';
+    updateDetectedUrlBadge();
     await renderFeeds();
     toast('Feed added successfully!', 'success');
   } catch (err) {
@@ -2758,8 +2899,9 @@ function setupRedditModal() {
       closeRedditModal();
       await renderFeeds();
       toast(isEditing ? 'Reddit feed setup updated!' : 'Reddit feed added successfully!', 'success');
-      if (!isEditing && inputUrl && inputUrl.value.includes('reddit.com')) {
+      if (!isEditing && inputUrl) {
         inputUrl.value = '';
+        updateDetectedUrlBadge();
       }
     } catch (err) {
       if (redditModalError) {
@@ -2824,7 +2966,7 @@ function switchTelegramTab(mode) {
   }
 }
 
-function openTelegramModal(editFeed = null) {
+function openTelegramModal(editFeed = null, initialUrl = '') {
   if (!telegramModalOverlay) return;
   editingTelegramFeed = editFeed || null;
   const tgModalTitle = telegramModalOverlay.querySelector('.public-access-title h2');
@@ -2860,8 +3002,8 @@ function openTelegramModal(editFeed = null) {
     }
     if (telegramCustomAlias) telegramCustomAlias.value = editingTelegramFeed.alias || '';
   } else {
-    const prefill = inputUrl ? inputUrl.value.trim() : '';
-    if (prefill && (prefill.includes('t.me/') || prefill.includes('telegram.'))) {
+    const prefill = initialUrl || (inputUrl ? inputUrl.value.trim() : '');
+    if (prefill && (prefill.includes('t.me') || prefill.includes('telegram') || /^tg:/i.test(prefill))) {
       if (prefill.includes('/c/') || prefill.includes('/+') || prefill.includes('joinchat/') || prefill.includes('#-')) {
         switchTelegramTab('private');
         if (telegramPrivateInput) telegramPrivateInput.value = prefill;
@@ -3006,8 +3148,9 @@ function setupTelegramModal() {
       if (telegramPublicInput) telegramPublicInput.value = '';
       if (telegramPrivateInput) telegramPrivateInput.value = '';
       if (telegramCustomAlias) telegramCustomAlias.value = '';
-      if (!isEditing && inputUrl && (inputUrl.value.includes('t.me') || inputUrl.value.includes('telegram'))) {
+      if (!isEditing && inputUrl) {
         inputUrl.value = '';
+        updateDetectedUrlBadge();
       }
       await renderFeeds();
       toast(isEditing ? 'Telegram feed setup updated!' : 'Telegram channel feed added!', 'success');
@@ -3098,7 +3241,7 @@ async function updateCalendarPreview() {
   }
 }
 
-function openCalendarModal(editFeed = null) {
+function openCalendarModal(editFeed = null, initialUrl = '') {
   if (!calendarModalOverlay) return;
   editingCalendarFeed = editFeed || null;
   const calModalTitle = calendarModalOverlay.querySelector('.public-access-title h2');
@@ -3119,7 +3262,7 @@ function openCalendarModal(editFeed = null) {
 
   const prefill = editingCalendarFeed
     ? (editingCalendarFeed.fullUrl || editingCalendarFeed.url || '')
-    : (inputUrl ? inputUrl.value.trim() : '');
+    : (initialUrl || (inputUrl ? inputUrl.value.trim() : ''));
 
   if (editingCalendarFeed) {
     if (prefill.startsWith('/') || prefill.startsWith('file://') || /^[a-zA-Z]:[\\/]/.test(prefill)) {
@@ -3130,13 +3273,14 @@ function openCalendarModal(editFeed = null) {
       if (calendarUrlInput) calendarUrlInput.value = prefill;
     }
     if (calendarCustomAlias) calendarCustomAlias.value = editingCalendarFeed.alias || '';
-  } else if (prefill && (prefill.endsWith('.ics') || prefill.includes('calendar.google.com') || prefill.includes('outlook.') || prefill.startsWith('webcal'))) {
-    if (prefill.startsWith('/') || prefill.startsWith('file://') || /^[a-zA-Z]:[\\/]/.test(prefill)) {
+  } else if (prefill) {
+    const cleanPrefill = prefill.replace(/^calendar:/i, '').trim();
+    if (cleanPrefill.startsWith('/') || cleanPrefill.startsWith('file://') || /^[a-zA-Z]:[\\/]/.test(cleanPrefill)) {
       switchCalendarTab('file');
-      if (calendarFileInput) calendarFileInput.value = prefill;
+      if (calendarFileInput) calendarFileInput.value = cleanPrefill;
     } else {
       switchCalendarTab('online');
-      if (calendarUrlInput) calendarUrlInput.value = prefill;
+      if (calendarUrlInput) calendarUrlInput.value = cleanPrefill;
     }
   } else {
     switchCalendarTab('online');
@@ -3232,7 +3376,10 @@ function setupCalendarModal() {
       if (calendarUrlInput) calendarUrlInput.value = '';
       if (calendarFileInput) calendarFileInput.value = '';
       if (calendarCustomAlias) calendarCustomAlias.value = '';
-      if (!isEditing && inputUrl) inputUrl.value = '';
+      if (!isEditing && inputUrl) {
+        inputUrl.value = '';
+        updateDetectedUrlBadge();
+      }
       await renderFeeds();
       toast(isEditing ? 'Calendar feed setup updated!' : 'Calendar feed added!', 'success');
     } catch (err) {
@@ -3472,49 +3619,116 @@ if (btnCleanupStoryMedia) {
   });
 }
 
+let activeInstagramMode = 'posts';
+
+function openInstagramModal(initialUsername = '', initialMode = 'posts') {
+  const modal = $('#ig-stories-modal');
+  const usernameInput = $('#ig-stories-username-input');
+  const aliasInput = $('#ig-stories-alias-input');
+  const errorEl = $('#ig-stories-modal-error');
+  if (!modal) return;
+
+  if (errorEl) {
+    errorEl.style.display = 'none';
+    errorEl.textContent = '';
+  }
+  if (usernameInput) {
+    usernameInput.value = initialUsername ? `@${String(initialUsername).replace(/^@+/, '')}` : '';
+  }
+  if (aliasInput) aliasInput.value = '';
+  setInstagramModalMode(initialMode || 'posts');
+  modal.style.display = 'flex';
+  loadStoryRetentionSettings();
+  setTimeout(() => {
+    if (usernameInput && !usernameInput.value) usernameInput.focus();
+    else $('#btn-submit-ig-stories-modal')?.focus();
+  }, 60);
+}
+
+function setInstagramModalMode(mode) {
+  activeInstagramMode = ['posts', 'stories', 'both'].includes(mode) ? mode : 'posts';
+  const modeBtns = document.querySelectorAll('#ig-feed-mode-group .ig-mode-card');
+  modeBtns.forEach((btn) => {
+    const active = btn.dataset.igMode === activeInstagramMode;
+    btn.classList.toggle('is-active', active);
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+  });
+
+  const hintEl = $('#ig-stories-mode-hint');
+  if (hintEl) {
+    hintEl.style.display = (activeInstagramMode === 'stories' || activeInstagramMode === 'both') ? 'block' : 'none';
+  }
+
+  const aliasInput = $('#ig-stories-alias-input');
+  if (aliasInput) {
+    if (activeInstagramMode === 'stories') {
+      aliasInput.placeholder = 'Leave blank for "username (Stories)"';
+    } else if (activeInstagramMode === 'both') {
+      aliasInput.placeholder = 'Optional base name (stories feed adds " (Stories)")';
+    } else {
+      aliasInput.placeholder = 'Leave blank to use username';
+    }
+  }
+
+  const submitText = $('#btn-submit-ig-stories-modal .btn-text');
+  if (submitText) {
+    if (activeInstagramMode === 'stories') submitText.textContent = 'Add Stories Feed';
+    else if (activeInstagramMode === 'both') submitText.textContent = 'Add Posts & Stories';
+    else submitText.textContent = 'Add Posts Feed';
+  }
+}
+
+function extractCleanInstagramHandle(raw) {
+  const s = String(raw || '').trim().replace(/\/+$/, '');
+  if (!s) return '';
+  const storiesMatch = s.match(/^(?:https?:\/\/)?(?:(?:www|m)\.)?instagram\.com\/stories\/([a-zA-Z0-9._]+)/i);
+  if (storiesMatch) return storiesMatch[1];
+  const profileMatch = s.match(/^(?:https?:\/\/)?(?:(?:www|m)\.)?instagram\.com\/([a-zA-Z0-9._]+)/i);
+  if (profileMatch) return profileMatch[1];
+  const prefixMatch = s.match(/^(?:ig-?stories|stories)\s*:\s*@?([a-zA-Z0-9._]+)/i);
+  if (prefixMatch) return prefixMatch[1];
+  const suffixMatch = s.match(/^@?([a-zA-Z0-9._]+)\/stories$/i);
+  if (suffixMatch) return suffixMatch[1];
+  return s.replace(/^@+/, '');
+}
+
 function setupIgStoriesModal() {
   const modal = $('#ig-stories-modal');
-  const openBtn = $('#btn-open-ig-stories-modal');
   const closeBtn = $('#btn-close-ig-stories-modal');
   const cancelBtn = $('#btn-cancel-ig-stories-modal');
   const submitBtn = $('#btn-submit-ig-stories-modal');
   const usernameInput = $('#ig-stories-username-input');
   const aliasInput = $('#ig-stories-alias-input');
   const errorEl = $('#ig-stories-modal-error');
+  const modeBtns = document.querySelectorAll('#ig-feed-mode-group .ig-mode-card');
 
-  if (!modal || !openBtn) return;
-
-  const openModal = () => {
-    if (errorEl) {
-      errorEl.style.display = 'none';
-      errorEl.textContent = '';
-    }
-    if (usernameInput) usernameInput.value = '';
-    if (aliasInput) aliasInput.value = '';
-    modal.style.display = 'flex';
-    loadStoryRetentionSettings();
-    setTimeout(() => usernameInput?.focus(), 60);
-  };
+  if (!modal) return;
 
   const closeModal = () => {
     modal.style.display = 'none';
   };
 
-  openBtn.addEventListener('click', openModal);
+  modeBtns.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      setInstagramModalMode(btn.dataset.igMode);
+    });
+  });
+
   closeBtn?.addEventListener('click', closeModal);
   cancelBtn?.addEventListener('click', closeModal);
   modal.addEventListener('click', (e) => {
     if (e.target === modal) closeModal();
   });
 
-  const submitStoriesFeed = async () => {
+  const submitInstagramFeeds = async () => {
     if (errorEl) {
       errorEl.style.display = 'none';
       errorEl.textContent = '';
     }
     const rawUser = usernameInput ? usernameInput.value.trim() : '';
+    const cleanUser = extractCleanInstagramHandle(rawUser);
     const alias = aliasInput ? aliasInput.value.trim() : '';
-    if (!rawUser) {
+    if (!cleanUser) {
       if (errorEl) {
         errorEl.textContent = 'Please enter an Instagram username or profile/story URL.';
         errorEl.style.display = 'block';
@@ -3523,29 +3737,95 @@ function setupIgStoriesModal() {
       return;
     }
 
+    const mode = activeInstagramMode;
     submitBtn.disabled = true;
     const spinner = submitBtn.querySelector('.btn-spinner');
     const textSpan = submitBtn.querySelector('.btn-text');
     if (spinner) spinner.style.display = 'inline-block';
-    if (textSpan) textSpan.textContent = 'Fetching Stories…';
+    if (textSpan) {
+      textSpan.textContent = mode === 'both'
+        ? 'Adding Posts & Stories…'
+        : mode === 'stories'
+          ? 'Fetching Stories…'
+          : 'Fetching Posts…';
+    }
 
     try {
-      const entry = await window.api.addFeed({
-        platform: 'instagram-stories',
-        username: rawUser,
-        alias: alias || undefined,
-      });
-      closeModal();
-      await renderFeeds();
-      const count = entry?.postCount || 0;
-      toast(
-        count > 0
-          ? `Added IG Stories feed for @${entry.username} (${count} story item${count === 1 ? '' : 's'})`
-          : `Added IG Stories feed for @${entry.username} (no active stories right now — will archive new ones automatically)`,
-        'success'
-      );
+      if (mode === 'posts') {
+        const entry = await window.api.addFeed({
+          targetUrl: `https://www.instagram.com/${cleanUser}/`,
+          alias: alias || undefined,
+        });
+        closeModal();
+        if (inputUrl) {
+          inputUrl.value = '';
+          updateDetectedUrlBadge();
+        }
+        await renderFeeds();
+        toast(`Added Instagram posts feed for @${entry?.username || cleanUser}!`, 'success');
+      } else if (mode === 'stories') {
+        const entry = await window.api.addFeed({
+          platform: 'instagram-stories',
+          username: cleanUser,
+          alias: alias || undefined,
+        });
+        closeModal();
+        if (inputUrl) {
+          inputUrl.value = '';
+          updateDetectedUrlBadge();
+        }
+        await renderFeeds();
+        const count = entry?.postCount || 0;
+        toast(
+          count > 0
+            ? `Added IG Stories feed for @${entry.username} (${count} story item${count === 1 ? '' : 's'})`
+            : `Added IG Stories feed for @${entry.username} (no active stories right now — will archive new ones automatically)`,
+          'success'
+        );
+      } else {
+        // Both Posts and Stories
+        const results = { posts: null, stories: null, errors: [] };
+        try {
+          results.posts = await window.api.addFeed({
+            targetUrl: `https://www.instagram.com/${cleanUser}/`,
+            alias: alias || undefined,
+          });
+        } catch (err) {
+          results.errors.push(`Posts: ${err?.message || err}`);
+        }
+        try {
+          results.stories = await window.api.addFeed({
+            platform: 'instagram-stories',
+            username: cleanUser,
+            alias: alias ? `${alias} (Stories)` : undefined,
+          });
+        } catch (err) {
+          results.errors.push(`Stories: ${err?.message || err}`);
+        }
+
+        await renderFeeds();
+        if (results.posts || results.stories) {
+          if (inputUrl) {
+            inputUrl.value = '';
+            updateDetectedUrlBadge();
+          }
+          if (results.errors.length === 0) {
+            closeModal();
+            toast(`Added Posts & Stories feeds for @${cleanUser}!`, 'success');
+          } else {
+            const okPart = results.posts ? 'Posts feed added' : 'Stories feed added';
+            if (errorEl) {
+              errorEl.textContent = `${okPart}, but ${results.errors.join('; ')}`;
+              errorEl.style.display = 'block';
+            }
+            toast(`${okPart} (partial error)`, 'info');
+          }
+        } else {
+          throw new Error(results.errors.join(' | ') || 'Failed to add Instagram feeds.');
+        }
+      }
     } catch (err) {
-      const msg = err?.message || 'Failed to add Instagram Stories feed.';
+      const msg = err?.message || 'Failed to add Instagram feed.';
       if (errorEl) {
         errorEl.textContent = msg;
         errorEl.style.display = 'block';
@@ -3554,21 +3834,21 @@ function setupIgStoriesModal() {
     } finally {
       submitBtn.disabled = false;
       if (spinner) spinner.style.display = 'none';
-      if (textSpan) textSpan.textContent = 'Add Stories Feed';
+      setInstagramModalMode(activeInstagramMode);
     }
   };
 
-  submitBtn?.addEventListener('click', submitStoriesFeed);
+  submitBtn?.addEventListener('click', submitInstagramFeeds);
   usernameInput?.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
       e.preventDefault();
-      submitStoriesFeed();
+      submitInstagramFeeds();
     }
   });
   aliasInput?.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
       e.preventDefault();
-      submitStoriesFeed();
+      submitInstagramFeeds();
     }
   });
 }

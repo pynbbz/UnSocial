@@ -148,24 +148,18 @@
 
       <!-- ── Tab: Add Feed ────────────────────────────────────────────────── -->
       <main id="tab-add" class="tab-pane active">
-        <!-- Section: Method Picker -->
-        <div class="add-modes">
-          <button type="button" class="mode-pill active" data-mode="quick">⚡ Quick URL</button>
-          <button type="button" class="mode-pill" data-mode="ig-stories">⭕ IG Stories</button>
-          <button type="button" class="mode-pill" data-mode="reddit">🔥 Reddit Builder</button>
-          <button type="button" class="mode-pill" data-mode="calendar">📅 Calendar</button>
-          <button type="button" class="mode-pill" data-mode="custom">🌐 Custom Site</button>
-        </div>
-
-        <!-- Mode 1: Quick Add -->
+        <!-- Unified URL Entry -->
         <section id="mode-quick" class="mode-section active">
           <div class="card">
-            <div class="card-title">Paste Any URL</div>
-            <p class="card-desc">Add Reddit subreddits, Telegram channels, Google/Outlook/.ics calendars, Twitter/X, Instagram posts or stories (<code>instagram.com/stories/user</code>), Facebook, LinkedIn, or .txt changelogs.</p>
+            <div class="card-header-with-badge">
+              <div class="card-title" style="margin-bottom: 0;">Add Feed</div>
+              <span id="remote-url-badge" class="badge remote-url-badge" style="display: none;"></span>
+            </div>
+            <p class="card-desc">Paste any URL — Instagram, Reddit, Telegram, Calendar (<code>.ics</code> / Google / Outlook), Twitter/X, Facebook, LinkedIn, <code>.txt</code>, or any website. Configuration options open automatically based on the link.</p>
             
             <form id="form-quick-add">
               <div class="input-with-button">
-                <input type="text" id="quick-url-input" class="input-field" placeholder="https://... (.ics, Google/Outlook Calendar, Reddit, social)" required spellcheck="false" />
+                <input type="text" id="quick-url-input" class="input-field" placeholder="https://… or @username" required spellcheck="false" autocomplete="off" />
                 <button type="submit" id="btn-quick-add" class="btn btn-primary">
                   <span>Add</span>
                   <span class="spinner" style="display: none;"></span>
@@ -177,28 +171,54 @@
           </div>
         </section>
 
-        <!-- Mode 1b: Instagram Stories Feed -->
+        <!-- Contextual Config: Instagram (Posts, Stories, or Both) -->
         <section id="mode-ig-stories" class="mode-section" style="display: none;">
           <div class="card">
             <div class="card-header-with-badge">
-              <div class="card-title">Instagram Stories Feed</div>
-              <span class="badge" style="color: var(--accent-instagram); border-color: rgba(225,48,108,0.4);">Anonymous</span>
+              <div class="card-title" style="margin-bottom: 0;">Instagram Feed</div>
+              <div class="card-header-right">
+                <span class="badge" style="color: var(--accent-instagram); border-color: rgba(225,48,108,0.4);">Instagram</span>
+                <button type="button" class="btn btn-outline btn-sm btn-close-config" title="Close" aria-label="Close">✕</button>
+              </div>
             </div>
-            <p class="card-desc">Create a separate RSS feed for an Instagram account's stories (public or private accounts you follow). Stories are fetched anonymously without marking them as seen, and images/videos are cached locally on your host.</p>
 
             <form id="form-ig-stories-add">
               <div class="form-group">
-                <label for="remote-ig-stories-username">Instagram Username or URL</label>
-                <input type="text" id="remote-ig-stories-username" class="input-field" placeholder="@username or https://www.instagram.com/stories/username/" required spellcheck="false" />
+                <label for="remote-ig-stories-username">Instagram Account</label>
+                <input type="text" id="remote-ig-stories-username" class="input-field" placeholder="@username or https://www.instagram.com/username/" required spellcheck="false" />
+              </div>
+
+              <div class="form-group">
+                <label>What would you like to add?</label>
+                <div class="ig-mode-grid" id="remote-ig-mode-group" role="radiogroup" aria-label="Instagram feed type">
+                  <button type="button" class="ig-mode-card active" data-ig-mode="posts" aria-pressed="true">
+                    <span class="ig-mode-icon">📷</span>
+                    <span class="ig-mode-title">Posts</span>
+                    <span class="ig-mode-desc">Grid posts &amp; reels</span>
+                  </button>
+                  <button type="button" class="ig-mode-card" data-ig-mode="stories" aria-pressed="false">
+                    <span class="ig-mode-icon">⭕</span>
+                    <span class="ig-mode-title">Stories</span>
+                    <span class="ig-mode-desc">Anonymous archive</span>
+                  </button>
+                  <button type="button" class="ig-mode-card" data-ig-mode="both" aria-pressed="false">
+                    <span class="ig-mode-icon">✨</span>
+                    <span class="ig-mode-title">Both</span>
+                    <span class="ig-mode-desc">Posts + Stories</span>
+                  </button>
+                </div>
+                <p id="remote-ig-stories-hint" class="card-desc" style="margin: 8px 0 0 0; display: none;">
+                  Stories are fetched anonymously without marking them as seen, and images/videos are cached locally on your host.
+                </p>
               </div>
 
               <div class="form-group">
                 <label for="remote-ig-stories-alias">Feed Name (optional)</label>
-                <input type="text" id="remote-ig-stories-alias" class="input-field" placeholder="Leave blank for &quot;username (Stories)&quot;" spellcheck="false" />
+                <input type="text" id="remote-ig-stories-alias" class="input-field" placeholder="Leave blank for default name" spellcheck="false" />
               </div>
 
               <button type="submit" id="btn-submit-ig-stories" class="btn btn-primary btn-block">
-                <span>Create Stories Feed</span>
+                <span>Add Posts Feed</span>
                 <span class="spinner" style="display: none;"></span>
               </button>
             </form>
@@ -207,12 +227,15 @@
           </div>
         </section>
 
-        <!-- Mode 2: Reddit Feed Builder -->
+        <!-- Contextual Config: Reddit Feed Builder -->
         <section id="mode-reddit" class="mode-section" style="display: none;">
           <div class="card reddit-builder-card">
             <div class="card-header-with-badge">
-              <div class="card-title">Reddit Feed Builder</div>
-              <span class="badge badge-reddit">Reddit</span>
+              <div class="card-title" style="margin-bottom: 0;">Reddit Feed Builder</div>
+              <div class="card-header-right">
+                <span class="badge badge-reddit">Reddit</span>
+                <button type="button" class="btn btn-outline btn-sm btn-close-config" title="Close" aria-label="Close">✕</button>
+              </div>
             </div>
 
             <!-- Reddit Sub-tabs -->
@@ -353,14 +376,50 @@
           </div>
         </section>
 
-        <!-- Mode 2b: Calendar to RSS Feed -->
+        <!-- Contextual Config: Telegram Channel -->
+        <section id="mode-telegram" class="mode-section" style="display: none;">
+          <div class="card">
+            <div class="card-header-with-badge">
+              <div class="card-title" style="margin-bottom: 0;">Telegram Channel Feed</div>
+              <div class="card-header-right">
+                <span id="remote-telegram-type-badge" class="badge badge-telegram">Public</span>
+                <button type="button" class="btn btn-outline btn-sm btn-close-config" title="Close" aria-label="Close">✕</button>
+              </div>
+            </div>
+            <p id="remote-telegram-desc" class="card-desc">Public channels are fetched directly without login. Private channels (<code>t.me/c/...</code> or invite links) use your host's Telegram session.</p>
+
+            <form id="form-telegram-add">
+              <div class="form-group">
+                <label for="remote-telegram-url">Telegram Channel URL or Handle</label>
+                <input type="text" id="remote-telegram-url" class="input-field" placeholder="https://t.me/channel_name" required spellcheck="false" />
+              </div>
+
+              <div class="form-group">
+                <label for="remote-telegram-alias">Feed Name (optional)</label>
+                <input type="text" id="remote-telegram-alias" class="input-field" placeholder="Leave blank to use channel title" spellcheck="false" />
+              </div>
+
+              <button type="submit" id="btn-submit-telegram" class="btn btn-primary btn-block">
+                <span>Create Telegram Feed</span>
+                <span class="spinner" style="display: none;"></span>
+              </button>
+            </form>
+
+            <div id="telegram-builder-status" class="status-msg" style="display:none;"></div>
+          </div>
+        </section>
+
+        <!-- Contextual Config: Calendar to RSS Feed -->
         <section id="mode-calendar" class="mode-section" style="display: none;">
           <div class="card">
             <div class="card-header-with-badge">
-              <div class="card-title">Calendar to RSS Feed</div>
-              <span class="badge badge-success">Calendar / .ics</span>
+              <div class="card-title" style="margin-bottom: 0;">Calendar to RSS Feed</div>
+              <div class="card-header-right">
+                <span class="badge badge-success">Calendar / .ics</span>
+                <button type="button" class="btn btn-outline btn-sm btn-close-config" title="Close" aria-label="Close">✕</button>
+              </div>
             </div>
-            <p class="card-desc">Convert public Google Calendars, Outlook Live / Microsoft 365 published calendars, or any <code>.ics</code> / <code>webcal://</code> link into an RSS feed for your RSS reader.</p>
+            <p class="card-desc">Convert public Google Calendars, Outlook Live / Microsoft 365 published calendars, or any <code>.ics</code> / <code>webcal://</code> link into an RSS feed.</p>
 
             <form id="form-calendar-add">
               <div class="form-group">
@@ -383,18 +442,15 @@
           </div>
         </section>
 
-        <!-- Mode 3: Interactive Custom Website Studio -->
+        <!-- Contextual Config: Interactive Custom Website Studio -->
         <section id="mode-custom" class="mode-section" style="display: none;">
-          <!-- Reconfigure banner (shown only when re-doing setup for an existing custom feed) -->
-          <div id="custom-reconfigure-banner" class="reconfigure-banner" style="display: none;">
-            <span id="custom-reconfigure-label">⚙️ Reconfiguring feed</span>
-            <button type="button" id="btn-cancel-custom-reconfigure" class="btn btn-outline btn-sm">Cancel</button>
-          </div>
-
-          <!-- Step A: Enter URL -->
-          <div id="custom-step-url" class="card">
-            <div class="card-title">Custom Website Visual Studio</div>
-            <p class="card-desc">Enter any website URL. Your UnSocial host will render it in Electron with full session support, and let you tap to select repeating items.</p>
+          <!-- Step A: URL / Loading fallback -->
+          <div id="custom-step-url" class="card" style="display: none;">
+            <div class="card-header-with-badge">
+              <div class="card-title" style="margin-bottom: 0;">Custom Website Visual Studio</div>
+              <button type="button" class="btn btn-outline btn-sm btn-close-config" title="Close" aria-label="Close">✕</button>
+            </div>
+            <p class="card-desc">Your UnSocial host renders the page in Electron with full session support so you can tap repeating items to track.</p>
             
             <form id="form-custom-start">
               <div class="input-with-button">

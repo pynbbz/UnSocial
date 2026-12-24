@@ -440,6 +440,102 @@ body {
   margin-bottom: 14px;
 }
 
+.card-header-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.badge-telegram {
+  background: rgba(38, 165, 228, 0.15);
+  color: #38bdf8;
+  border: 1px solid rgba(38, 165, 228, 0.35);
+}
+
+.remote-url-badge {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+}
+
+.remote-url-badge[data-kind="instagram"] {
+  background: rgba(225, 48, 108, 0.16);
+  border-color: rgba(225, 48, 108, 0.4);
+  color: #f472b6;
+}
+
+.remote-url-badge[data-kind="reddit"] {
+  background: rgba(255, 69, 0, 0.16);
+  border-color: rgba(255, 69, 0, 0.4);
+  color: var(--accent-reddit);
+}
+
+.remote-url-badge[data-kind="telegram"] {
+  background: rgba(38, 165, 228, 0.16);
+  border-color: rgba(38, 165, 228, 0.4);
+  color: #38bdf8;
+}
+
+.remote-url-badge[data-kind="calendar"] {
+  background: rgba(16, 185, 129, 0.16);
+  border-color: rgba(16, 185, 129, 0.4);
+  color: var(--accent-green);
+}
+
+.remote-url-badge[data-kind="custom"] {
+  background: rgba(139, 92, 246, 0.16);
+  border-color: rgba(139, 92, 246, 0.4);
+  color: #c4b5fd;
+}
+
+.ig-mode-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+}
+
+.ig-mode-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 3px;
+  padding: 10px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease;
+}
+
+.ig-mode-card:hover {
+  border-color: rgba(225, 48, 108, 0.5);
+  color: var(--text-main);
+}
+
+.ig-mode-card.active {
+  background: rgba(225, 48, 108, 0.15);
+  border-color: var(--accent-instagram);
+  color: var(--text-main);
+}
+
+.ig-mode-icon {
+  font-size: 18px;
+  line-height: 1;
+}
+
+.ig-mode-title {
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.ig-mode-desc {
+  font-size: 11px;
+  color: var(--text-dim);
+  line-height: 1.25;
+}
+
 .badge {
   display: inline-block;
   padding: 2px 8px;
@@ -1020,13 +1116,15 @@ body {
   display: flex;
   justify-content: space-between;
   align-items: flex-start;
+  gap: 8px;
 }
 
 .feed-item-info {
   display: flex;
   align-items: center;
   gap: 10px;
-  overflow: hidden;
+  min-width: 0;
+  flex: 1;
 }
 
 .feed-platform-icon {
@@ -1053,7 +1151,15 @@ body {
 .feed-platform-icon.txt { color: #f59e0b; }
 
 .feed-name-block {
-  overflow: hidden;
+  min-width: 0;
+  flex: 1;
+}
+
+.feed-alias-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
 }
 
 .feed-alias {
@@ -1062,6 +1168,8 @@ body {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  min-width: 0;
+  flex: 0 1 auto;
 }
 
 .feed-handle {
@@ -1072,6 +1180,52 @@ body {
   text-overflow: ellipsis;
 }
 
+.btn-card-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.12s ease;
+}
+
+.btn-card-icon:active {
+  transform: scale(0.94);
+}
+
+.btn-card-icon:disabled {
+  opacity: 0.5;
+  pointer-events: none;
+}
+
+.btn-rename-feed {
+  width: 24px;
+  height: 24px;
+}
+
+.btn-rename-feed:hover {
+  background: var(--bg-card-hover);
+  border-color: var(--border);
+  color: var(--text-main);
+}
+
+.btn-delete-feed {
+  margin: -2px -2px 0 0;
+}
+
+.btn-delete-feed:hover {
+  background: rgba(248, 113, 113, 0.15);
+  border-color: rgba(248, 113, 113, 0.4);
+  color: #f87171;
+}
+
 /* Feed URL snippet */
 .feed-url-row {
   display: flex;
@@ -1080,7 +1234,7 @@ body {
   background: var(--bg-input);
   border: 1px solid var(--border);
   border-radius: 6px;
-  padding: 5px 8px;
+  padding: 4px 4px 4px 8px;
   font-size: 12px;
   overflow: hidden;
 }
@@ -1092,6 +1246,8 @@ body {
 }
 
 .feed-url-code {
+  flex: 1;
+  min-width: 0;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 11px;
   color: var(--text-muted);
@@ -1102,11 +1258,44 @@ body {
   letter-spacing: -0.2px;
 }
 
+.btn-copy-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  margin-left: auto;
+  padding: 4px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  color: var(--text-main);
+  font-size: 11px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.12s ease;
+}
+
+.btn-copy-inline:hover {
+  background: var(--bg-card-hover);
+  border-color: #3f444c;
+}
+
+.btn-copy-inline:active {
+  transform: scale(0.96);
+}
+
+.btn-copy-inline.is-copied {
+  background: rgba(16, 185, 129, 0.15);
+  border-color: rgba(16, 185, 129, 0.4);
+  color: var(--accent-green);
+}
+
 .feed-item-meta {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 12px;
+  gap: 10px;
   font-size: 12px;
   color: var(--text-dim);
 }

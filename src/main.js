@@ -882,6 +882,7 @@ app.whenReady().then(async () => {
     refreshAll: () => refreshAllCore(),
     checkPlatforms: () => checkAllPlatforms(),
     renameFeed: (username, platform, newAlias, filterKeywords, usesLogin) => renameFeedCore(username, platform, newAlias, filterKeywords, usesLogin),
+    removeFeed: (username, platform) => removeFeedCore(username, platform),
     confirmCustomLogin: (username) => confirmCustomLoginCore(username),
     getNotifications: () => notificationLog,
   });
@@ -2962,7 +2963,7 @@ ipcMain.handle('rename-feed', (_e, username, platform, newAlias, filterKeywords,
   return renameFeedCore(username, platform, newAlias, filterKeywords, usesLogin);
 });
 
-ipcMain.handle('remove-feed', (_e, username, platform) => {
+function removeFeedCore(username, platform) {
   const plat = platform || 'instagram';
   const currentFeeds = store.get('feeds') || [];
   const removed = currentFeeds.find(
@@ -2995,6 +2996,10 @@ ipcMain.handle('remove-feed', (_e, username, platform) => {
 
   notifyFeedsUpdated();
   return feeds;
+}
+
+ipcMain.handle('remove-feed', (_e, username, platform) => {
+  return removeFeedCore(username, platform);
 });
 
 async function refreshFeedCore(username, platform) {

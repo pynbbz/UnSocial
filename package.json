@@ -1,8 +1,9 @@
 {
   "name": "unsocial",
-  "version": "2.0.33",
+  "version": "2.0.35",
   "description": "Social media to RSS Feed converter - Desktop App",
   "main": "src/main.js",
+  "author": "pynbbz <pynbbz@gmail.com>",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -58,7 +59,8 @@
       ],
       "icon": "assets/icon.png",
       "category": "public.app-category.utilities",
-      "artifactName": "UnSocial-${version}-arm64.${ext}"
+      "artifactName": "UnSocial-${version}-arm64.${ext}",
+      "notarize": false
     },
     "dmg": {
       "title": "UnSocial",

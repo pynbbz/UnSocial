@@ -799,6 +799,23 @@ function startFeedServer(store, bridge = {}) {
     }
   });
 
+  // ── Remote API: Delete Feed ───────────────────────────────────────────────
+  app.post('/api/feed/delete', requireWebAuth, async (req, res) => {
+    try {
+      const { username, platform } = req.body || {};
+      if (!username || typeof username !== 'string') throw new Error('Username required');
+      if (!bridge.removeFeed) throw new Error('Feed delete not available in bridge');
+
+      const feeds = await bridge.removeFeed(username, platform);
+      res.json({
+        success: true,
+        feeds: enrichFeedsList(feeds),
+      });
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+
   // ── Remote API: Confirm Custom Feed Login ─────────────────────────────────
   app.post('/api/feed/confirm-login', requireWebAuth, async (req, res) => {
     try {

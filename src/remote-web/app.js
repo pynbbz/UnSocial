@@ -12,8 +12,7 @@
   let feedSearchQuery = '';
   let activeCategory = 'All';
   let editingFeedId = null;
-  let reconfiguringFeedId = null;
-  let reconfigureCustomTarget = null;
+  let activeRemoteIgMode = 'posts';
 
   // DOM Elements
   const viewLogin = document.getElementById('view-login');
@@ -36,8 +35,9 @@
 
   const navTabs = document.querySelectorAll('.tab-button');
   const tabPanes = document.querySelectorAll('.tab-pane');
-  const modePills = document.querySelectorAll('.mode-pill');
-  const modeSections = document.querySelectorAll('.mode-section');
+  const configSections = document.querySelectorAll('#mode-ig-stories, #mode-reddit, #mode-telegram, #mode-calendar, #mode-custom');
+  const quickSection = document.getElementById('mode-quick');
+  const remoteUrlBadge = document.getElementById('remote-url-badge');
 
   const feedsCountBadge = document.getElementById('feeds-count-badge');
   const feedsListContainer = document.getElementById('feeds-list-container');
@@ -86,9 +86,6 @@
   const btnScrollPage = document.getElementById('btn-scroll-page');
   const studioCandidatesRow = document.getElementById('studio-candidates-row');
   const studioCandidatesList = document.getElementById('studio-candidates-list');
-  const customReconfigureBanner = document.getElementById('custom-reconfigure-banner');
-  const customReconfigureLabel = document.getElementById('custom-reconfigure-label');
-  const btnCancelCustomReconfigure = document.getElementById('btn-cancel-custom-reconfigure');
 
   const toastEl = document.getElementById('toast');
 
@@ -245,9 +242,8 @@
           body: JSON.stringify({ wizardId: wizId }),
         });
       } catch (_) {}
-      clearCustomReconfigureState();
       if (customStepInteractive) customStepInteractive.style.display = 'none';
-      if (customStepUrl) customStepUrl.style.display = 'block';
+      if (customStepUrl) customStepUrl.style.display = 'none';
     }
     try {
       await api('/api/logout', { method: 'POST' });
@@ -297,17 +293,139 @@
     });
   });
 
-  // ── Add Modes (Quick / Reddit / Custom) ────────────────────────────────────
-  modePills.forEach((pill) => {
-    pill.addEventListener('click', () => {
-      modePills.forEach((p) => p.classList.remove('active'));
-      modeSections.forEach((s) => s.style.display = 'none');
+  // ── Unified Smart URL Detection & Contextual Config Panels ────────────────
+  function detectAddUrlIntent(rawInput) {
+    const trimmed = String(rawInput || '').trim();
+    if (!trimmed) return null;
+    const noTrail = trimmed.replace(/\/+$/, '');
 
-      pill.classList.add('active');
-      const targetSection = document.getElementById(`mode-${pill.dataset.mode}`);
-      if (targetSection) targetSection.style.display = 'block';
+    // 1. Facebook
+    if (/^(?:https?:\/\/)?(?:(?:www|m|mobile)\.)?facebook\.com(?:\/|$)/i.test(noTrail)) {
+      return { type: 'direct', platform: 'facebook', label: 'Facebook' };
+    }
+
+    // 2. Twitter / X
+    if (/^(?:https?:\/\/)?(?:(?:www|mobile)\.)?(?:x|twitter)\.com(?:\/|$)/i.test(noTrail)) {
+      return { type: 'direct', platform: 'twitter', label: 'Twitter / X' };
+    }
+
+    // 3. LinkedIn
+    if (/^(?:https?:\/\/)?(?:www\.)?linkedin\.com(?:\/|$)/i.test(noTrail)) {
+      return { type: 'direct', platform: 'linkedin', label: 'LinkedIn' };
+    }
+
+    // 4. Instagram Stories URL or shorthand
+    const igStoriesUrl = noTrail.match(
+      /^(?:https?:\/\/)?(?:(?:www|m)\.)?instagram\.com\/stories\/([a-zA-Z0-9._]+)(?:\/[0-9]+)?(?:[?#].*)?$/i
+    );
+    if (igStoriesUrl && !['highlights', 'tags', 'locations', 'login', 'accounts'].includes(igStoriesUrl[1].toLowerCase())) {
+      return { type: 'instagram', mode: 'stories', username: igStoriesUrl[1], label: 'Instagram Stories' };
+    }
+    const igStoriesPrefix = noTrail.match(/^(?:ig-?stories|stories)\s*:\s*@?([a-zA-Z0-9._]{1,30})$/i);
+    if (igStoriesPrefix) {
+      return { type: 'instagram', mode: 'stories', username: igStoriesPrefix[1], label: 'Instagram Stories' };
+    }
+    const igStoriesSuffix = noTrail.match(/^@([a-zA-Z0-9._]{1,30})\/stories$/i);
+    if (igStoriesSuffix) {
+      return { type: 'instagram', mode: 'stories', username: igStoriesSuffix[1], label: 'Instagram Stories' };
+    }
+
+    // 5. Instagram Profile URL
+    const igProfileUrl = noTrail.match(
+      /^(?:https?:\/\/)?(?:(?:www|m)\.)?instagram\.com\/([a-zA-Z0-9._]+)(?:[/?#].*)?$/i
+    );
+    if (igProfileUrl && !['stories', 'explore', 'direct', 'accounts', 'reels', 'p', 'reel', 'tv'].includes(igProfileUrl[1].toLowerCase())) {
+      return { type: 'instagram', mode: 'posts', username: igProfileUrl[1], label: 'Instagram' };
+    }
+    if (/^(?:https?:\/\/)?(?:(?:www|m)\.)?instagram\.com\/?$/i.test(noTrail)) {
+      return { type: 'instagram', mode: 'posts', username: '', label: 'Instagram' };
+    }
+
+    // 6. .txt changelog URL
+    if (/^https?:\/\/[^?#]+\.txt(?:[?#].*)?$/i.test(trimmed)) {
+      return { type: 'direct', platform: 'txt', label: 'Text Changelog' };
+    }
+
+    // 7. Telegram URL or shorthand
+    if (
+      /^(?:https?:\/\/)?(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog|web\.telegram\.org)(?:\/|#|$)/i.test(noTrail) ||
+      /^tg:/i.test(noTrail)
+    ) {
+      return { type: 'telegram', label: 'Telegram' };
+    }
+
+    // 8. Reddit URL or shorthand
+    if (
+      /^(?:https?:\/\/)?(?:[a-zA-Z0-9-]+\.)?reddit\.com(?:\/|$)/i.test(noTrail) ||
+      /^\/?(?:r|u|user)\/[a-zA-Z0-9_+]*/i.test(noTrail)
+    ) {
+      return { type: 'reddit', label: 'Reddit' };
+    }
+
+    // 9. Calendar URL (.ics, webcal://, Google Calendar, Outlook Calendar)
+    if (
+      /^webcals?:\/\//i.test(trimmed) ||
+      /^calendar:/i.test(trimmed) ||
+      /\.ics(?:[?#].*)?$/i.test(trimmed) ||
+      /^(?:https?:\/\/)?calendar\.google\.com(?:\/|$)/i.test(noTrail) ||
+      /^(?:https?:\/\/)?outlook\.(?:live|office365|office)\.com\/owa\/calendar(?:\/|$)/i.test(noTrail) ||
+      /@(?:group(?:\.v)?|import)\.calendar\.google\.com$/i.test(noTrail)
+    ) {
+      return { type: 'calendar', label: 'Calendar' };
+    }
+
+    // 10. Bare @username or username -> Instagram
+    const bare = noTrail.replace(/^@/, '');
+    if (/^[a-zA-Z0-9._]{1,30}$/.test(bare) && !bare.includes('..') && !/^[a-zA-Z0-9-]+\.(?:com|org|net|io|co|dev|app|ai|gov|edu|me|tv|gg|news|blog)$/i.test(bare)) {
+      return { type: 'instagram', mode: 'posts', username: bare, label: 'Instagram' };
+    }
+
+    // 11. Any other website URL -> Custom Website
+    if (/^https?:\/\/.+/i.test(trimmed) || /^[a-zA-Z0-9][-a-zA-Z0-9]*\.[a-zA-Z]{2,}(?:\/.*)?$/i.test(trimmed)) {
+      return { type: 'custom', label: 'Custom Website' };
+    }
+
+    return null;
+  }
+
+  function updateRemoteUrlBadge() {
+    if (!remoteUrlBadge || !quickUrlInput) return;
+    const intent = detectAddUrlIntent(quickUrlInput.value);
+    if (!intent) {
+      remoteUrlBadge.style.display = 'none';
+      remoteUrlBadge.textContent = '';
+      remoteUrlBadge.removeAttribute('data-kind');
+      return;
+    }
+    const kind = intent.type === 'direct' ? intent.platform : intent.type;
+    remoteUrlBadge.textContent = intent.label;
+    remoteUrlBadge.setAttribute('data-kind', kind);
+    remoteUrlBadge.style.display = 'inline-block';
+  }
+
+  function closeConfigPanels({ keepQuickStatus = false } = {}) {
+    configSections.forEach((s) => { s.style.display = 'none'; });
+    if (quickSection) quickSection.style.display = 'block';
+    if (!keepQuickStatus && quickAddStatus) quickAddStatus.style.display = 'none';
+  }
+
+  function showConfigPanel(sectionId, { hideQuick = false } = {}) {
+    configSections.forEach((s) => {
+      s.style.display = s.id === sectionId ? 'block' : 'none';
+    });
+    if (quickSection) quickSection.style.display = hideQuick ? 'none' : 'block';
+  }
+
+  document.querySelectorAll('.btn-close-config').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      closeConfigPanels();
+      quickUrlInput?.focus();
     });
   });
+
+  if (quickUrlInput) {
+    quickUrlInput.addEventListener('input', updateRemoteUrlBadge);
+  }
 
   // ── Load Platform Statuses ────────────────────────────────────────────────
   async function loadPlatforms({ skipRender = false } = {}) {
@@ -604,7 +722,6 @@
         : 'Never';
       const currentKeywords = (Array.isArray(feed.filterKeywords) ? feed.filterKeywords : []).join(', ');
       const isEditing = editingFeedId === feedIdentity;
-      const isReconfiguring = reconfiguringFeedId === feedIdentity;
       const customNeedsRelogin = plat === 'custom' && Boolean(feed.loginError || feed.loginPaused || (feed.usesLogin && feed.loggedIn === false));
       const hasIssue = Boolean(hasIssueByFeed.get(feed));
 
@@ -654,52 +771,6 @@
         `;
       }
 
-      if (isReconfiguring) {
-        const sourceUrl = feed.fullUrl || feed.url || '';
-        return `
-          <div class="feed-item-card is-editing is-reconfiguring" data-username="${escapeHtml(usernameStr)}" data-platform="${escapeHtml(plat)}" data-feedkey="${escapeHtml(feedKey)}" data-domid="${escapeHtml(domId)}">
-            <div class="feed-item-top">
-              <div class="feed-item-info">
-                <div class="feed-platform-icon ${escapeHtml(plat)}">
-                  ${getPlatformIcon(plat)}
-                </div>
-                <div class="feed-name-block">
-                  <div class="feed-alias">Re-do Setup: ${escapeHtml(alias)}</div>
-                  <div class="feed-handle">RSS link stays unchanged</div>
-                </div>
-              </div>
-            </div>
-
-            <div class="feed-edit-container">
-              <div class="feed-edit-row">
-                <label class="feed-edit-label" for="reconfig-url-${domId}">Source URL or Handle</label>
-                <input type="text" id="reconfig-url-${domId}" class="input-field reconfig-url-input" value="${escapeHtml(sourceUrl)}" placeholder="https://..." spellcheck="false" />
-                <span class="feed-edit-hint">Modify the URL or handle and re-scrape in place without changing your RSS feed link.</span>
-              </div>
-              <div class="feed-edit-row">
-                <label class="feed-edit-label" for="reconfig-alias-${domId}">Feed Title / Alias (optional)</label>
-                <input type="text" id="reconfig-alias-${domId}" class="input-field reconfig-alias-input" value="${escapeHtml(alias)}" placeholder="Keep current name" />
-              </div>
-              ${plat === 'reddit' ? `
-              <div class="feed-edit-row">
-                <label class="feed-edit-label" style="display:flex;align-items:center;gap:6px;cursor:pointer;">
-                  <input type="checkbox" id="reconfig-direct-link-${domId}" ${feed.directExternalLink ? 'checked' : ''} />
-                  <span>▶ Direct Media Link (open external video/link directly)</span>
-                </label>
-              </div>
-              ` : ''}
-              <div class="feed-edit-actions">
-                <button type="button" class="btn btn-primary btn-sm btn-save-reconfigure">
-                  <span class="btn-text">Save Setup</span>
-                  <span class="spinner" style="display: none;"></span>
-                </button>
-                <button type="button" class="btn btn-outline btn-sm btn-cancel-reconfigure">Cancel</button>
-              </div>
-            </div>
-          </div>
-        `;
-      }
-
       const customStatusMeta = plat === 'custom'
         ? customNeedsRelogin
           ? `<span class="badge-warning" title="${escapeHtml(feed.lastError || 'Re-login needed on desktop app')}">⚠️ Re-login Needed</span>`
@@ -718,43 +789,47 @@
                 ${getPlatformIcon(plat)}
               </div>
               <div class="feed-name-block">
-                <div class="feed-alias">${escapeHtml(alias)}</div>
+                <div class="feed-alias-row">
+                  <div class="feed-alias" title="${escapeHtml(alias)}">${escapeHtml(alias)}</div>
+                  <button type="button" class="btn-card-icon btn-rename-feed" data-feedid="${escapeHtml(feedIdentity)}" data-domid="${escapeHtml(domId)}" title="Rename feed" aria-label="Rename feed">
+                    <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M12 20h9"/>
+                      <path d="M16.5 3.5a2.1 2.1 0 1 1 3 3L7 19l-4 1 1-4 12.5-12.5z"/>
+                    </svg>
+                  </button>
+                </div>
                 <div class="feed-handle">${plat === 'reddit' ? 'r/' : (plat === 'custom' || plat === 'calendar' || plat === 'txt') ? '' : '@'}${escapeHtml(usernameStr)}</div>
               </div>
             </div>
-            <span class="badge ${count > 0 ? 'badge-success' : ''}">${count} ${plat === 'calendar' ? 'events' : (plat === 'instagram-stories' ? 'stories' : 'items')}</span>
+            <button type="button" class="btn-card-icon btn-delete-feed" data-username="${escapeHtml(usernameStr)}" data-platform="${escapeHtml(plat)}" data-alias="${escapeHtml(alias)}" title="Delete feed from UnSocial" aria-label="Delete feed">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="3 6 5 6 21 6"/>
+                <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>
+                <path d="M10 11v6"/>
+                <path d="M14 11v6"/>
+                <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/>
+              </svg>
+            </button>
           </div>
 
           <div class="feed-url-row">
             <span class="feed-url-icon">🔗</span>
             <code class="feed-url-code" title="${escapeHtml(feed.rssUrl || '')}">${escapeHtml(feed.rssUrl || '')}</code>
+            <button type="button" class="btn-copy-inline btn-copy-feed" data-url="${escapeHtml(feed.rssUrl || '')}" title="Copy RSS URL" aria-label="Copy RSS URL">
+              <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
+                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+              </svg>
+              <span class="copy-label">Copy</span>
+            </button>
           </div>
 
           <div class="feed-item-meta">
+            <span class="badge ${count > 0 ? 'badge-success' : ''}">${count} ${plat === 'calendar' ? 'events' : (plat === 'instagram-stories' ? 'stories' : 'items')}</span>
             <span>Checked: ${escapeHtml(lastChecked)}</span>
             <span>Type: ${escapeHtml(plat === 'instagram-stories' ? 'IG Stories (Anonymous)' : plat)}</span>
             ${customStatusMeta}
             ${feed.filterKeywords && feed.filterKeywords.length > 0 ? `<span class="badge-filter" title="Excluded keywords: ${escapeHtml(currentKeywords)}">Filtered (${feed.filterKeywords.length})</span>` : ''}
-          </div>
-
-          <div class="feed-item-actions">
-            <button type="button" class="btn btn-outline btn-sm btn-copy-feed" data-url="${escapeHtml(feed.rssUrl || '')}">
-              📋 Copy RSS
-            </button>
-            <button type="button" class="btn btn-outline btn-sm btn-rename-feed" data-feedid="${escapeHtml(feedIdentity)}" data-domid="${escapeHtml(domId)}" title="Rename feed and auto-update URL">
-              ✏️ Rename
-            </button>
-            <button type="button" class="btn btn-outline btn-sm btn-reconfigure-feed" data-username="${escapeHtml(usernameStr)}" data-platform="${escapeHtml(plat)}" data-feedid="${escapeHtml(feedIdentity)}" data-domid="${escapeHtml(domId)}" title="Re-do setup (edit URL or items)">
-              ⚙️ Setup
-            </button>
-            ${(plat === 'custom' && customNeedsRelogin) ? `
-            <button type="button" class="btn btn-outline btn-sm btn-confirm-custom-login" data-username="${escapeHtml(usernameStr)}" title="Manually confirm login and refresh feed">
-              ✓ Confirm Logged In
-            </button>
-            ` : ''}
-            <button type="button" class="btn btn-outline btn-sm btn-refresh-feed" data-username="${escapeHtml(usernameStr)}" data-platform="${escapeHtml(plat)}">
-              ↻ Refresh
-            </button>
           </div>
         </div>
       `;
@@ -764,66 +839,78 @@
     attachFeedCardActions();
   }
 
+  function copyTextToClipboard(text) {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      return navigator.clipboard.writeText(text);
+    }
+    return new Promise((resolve, reject) => {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+        if (ok) resolve();
+        else reject(new Error('execCommand copy failed'));
+      } catch (err) {
+        reject(err);
+      }
+    });
+  }
+
   function attachFeedCardActions() {
-    // 1. Copy RSS actions
+    // 1. Copy RSS actions (inline on right of URL)
     feedsListContainer.querySelectorAll('.btn-copy-feed').forEach((btn) => {
       btn.addEventListener('click', () => {
         const url = btn.dataset.url;
         if (!url) return;
-        navigator.clipboard.writeText(url).then(() => {
+        copyTextToClipboard(url).then(() => {
           showToast('Copied RSS URL to clipboard!');
+          btn.classList.add('is-copied');
+          const label = btn.querySelector('.copy-label');
+          if (label) label.textContent = 'Copied';
+          setTimeout(() => {
+            btn.classList.remove('is-copied');
+            if (label) label.textContent = 'Copy';
+          }, 1500);
         }).catch(() => {
           prompt('Copy RSS URL:', url);
         });
       });
     });
 
-    // 2. Single Feed Refresh actions
-    feedsListContainer.querySelectorAll('.btn-refresh-feed').forEach((btn) => {
+    // 2. Delete Feed actions (top right inside card)
+    feedsListContainer.querySelectorAll('.btn-delete-feed').forEach((btn) => {
       btn.addEventListener('click', async () => {
         const username = btn.dataset.username;
         const platform = btn.dataset.platform;
+        const alias = btn.dataset.alias || username;
+        if (!confirm(`Remove "${alias}" from UnSocial?`)) return;
+
         btn.disabled = true;
-        btn.classList.add('rotating');
         try {
-          await api('/api/feed/refresh', {
+          const res = await api('/api/feed/delete', {
             method: 'POST',
             body: JSON.stringify({ username, platform }),
           });
-          showToast(`Refreshed ${username}!`);
-          await loadFeeds();
-        } catch (err) {
-          showToast(`Refresh failed: ${err.message}`);
-        } finally {
-          btn.disabled = false;
-          btn.classList.remove('rotating');
-        }
-      });
-    });
-
-    // 2b. Confirm Custom Feed Login actions
-    feedsListContainer.querySelectorAll('.btn-confirm-custom-login').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        const username = btn.dataset.username;
-        btn.disabled = true;
-        btn.textContent = 'Verifying…';
-        try {
-          const res = await api('/api/feed/confirm-login', {
-            method: 'POST',
-            body: JSON.stringify({ username }),
-          });
-          if (res?.refreshError) {
-            showToast(`Marked logged in, but refresh failed: ${res.refreshError}`, 4500);
-          } else if (res?.confirmedCount > 1 && res?.domain) {
-            showToast(`Confirmed login for ${res.confirmedCount} feeds on ${res.domain}!`);
-          } else {
-            showToast(`Confirmed login for @${username}!`);
+          if (editingFeedId === `${platform}:${username}`) {
+            editingFeedId = null;
           }
-          await loadFeeds();
+          showToast(`Removed ${alias}`);
+          if (res && Array.isArray(res.feeds)) {
+            cachedFeeds = res.feeds;
+            feedsCountBadge.textContent = cachedFeeds.length;
+            renderFeedsList();
+          } else {
+            await loadFeeds();
+          }
         } catch (err) {
-          showToast(`Confirm failed: ${err.message}`, 4500);
+          showToast(`Delete failed: ${err.message}`);
           btn.disabled = false;
-          btn.textContent = '✓ Confirm Logged In';
         }
       });
     });
@@ -833,7 +920,6 @@
       btn.addEventListener('click', () => {
         const feedId = btn.dataset.feedid;
         const domId = btn.dataset.domid;
-        reconfiguringFeedId = null;
         editingFeedId = feedId;
         renderFeedsList();
         const input = document.getElementById(`rename-input-${domId}`);
@@ -844,36 +930,8 @@
       });
     });
 
-    // 3b. Re-do Setup actions
-    feedsListContainer.querySelectorAll('.btn-reconfigure-feed').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const username = btn.dataset.username;
-        const platform = btn.dataset.platform;
-        const feedId = btn.dataset.feedid;
-        const domId = btn.dataset.domid;
-        const feed = cachedFeeds.find(
-          (f) => f.username === username && (f.platform || 'instagram') === platform
-        );
-        if (!feed) return;
-
-        if (platform === 'custom') {
-          startCustomReconfigureUI(feed);
-          return;
-        }
-
-        editingFeedId = null;
-        reconfiguringFeedId = feedId;
-        renderFeedsList();
-        const urlInput = document.getElementById(`reconfig-url-${domId}`);
-        if (urlInput) {
-          urlInput.focus();
-          urlInput.select();
-        }
-      });
-    });
-
     // 4. Editing card actions (Save / Cancel for Rename)
-    const editingCard = feedsListContainer.querySelector('.feed-item-card.is-editing:not(.is-reconfiguring)');
+    const editingCard = feedsListContainer.querySelector('.feed-item-card.is-editing');
     if (editingCard) {
       const domId = editingCard.dataset.domid;
       const username = editingCard.dataset.username;
@@ -959,90 +1017,6 @@
       if (renameInput) renameInput.addEventListener('keydown', handleKey);
       if (filterInput) filterInput.addEventListener('keydown', handleKey);
     }
-
-    // 5. Reconfiguring card actions (Save / Cancel for Re-do Setup)
-    const reconfigCard = feedsListContainer.querySelector('.feed-item-card.is-reconfiguring');
-    if (reconfigCard) {
-      const domId = reconfigCard.dataset.domid;
-      const username = reconfigCard.dataset.username;
-      const platform = reconfigCard.dataset.platform;
-      const urlInput = document.getElementById(`reconfig-url-${domId}`);
-      const aliasInput = document.getElementById(`reconfig-alias-${domId}`);
-      const directLinkInput = document.getElementById(`reconfig-direct-link-${domId}`);
-      const btnSave = reconfigCard.querySelector('.btn-save-reconfigure');
-      const btnCancel = reconfigCard.querySelector('.btn-cancel-reconfigure');
-
-      const doSaveReconfig = async () => {
-        const newUrl = urlInput ? urlInput.value.trim() : '';
-        if (!newUrl) {
-          showToast('Please enter a source URL or handle');
-          return;
-        }
-        const alias = aliasInput ? aliasInput.value.trim() : '';
-        const payload = {
-          oldUsername: username,
-          oldPlatform: platform,
-          targetUrl: newUrl,
-          url: newUrl,
-          fullUrl: newUrl,
-          alias: alias || undefined,
-        };
-        if (platform === 'reddit' && directLinkInput) {
-          payload.platform = 'reddit';
-          payload.directExternalLink = Boolean(directLinkInput.checked);
-        } else if (platform === 'calendar') {
-          payload.platform = 'calendar';
-        }
-
-        if (btnSave) {
-          btnSave.disabled = true;
-          const textSpan = btnSave.querySelector('.btn-text');
-          const spinner = btnSave.querySelector('.spinner');
-          if (textSpan) textSpan.textContent = 'Saving…';
-          if (spinner) spinner.style.display = 'inline-block';
-        }
-
-        try {
-          await api('/api/feed/reconfigure', {
-            method: 'POST',
-            body: JSON.stringify(payload),
-          });
-          reconfiguringFeedId = null;
-          showToast('Feed setup updated!');
-          await loadFeeds();
-        } catch (err) {
-          showToast(`Setup update failed: ${err.message}`);
-          if (btnSave) {
-            btnSave.disabled = false;
-            const textSpan = btnSave.querySelector('.btn-text');
-            const spinner = btnSave.querySelector('.spinner');
-            if (textSpan) textSpan.textContent = 'Save Setup';
-            if (spinner) spinner.style.display = 'none';
-          }
-        }
-      };
-
-      if (btnSave) btnSave.addEventListener('click', doSaveReconfig);
-      if (btnCancel) {
-        btnCancel.addEventListener('click', () => {
-          reconfiguringFeedId = null;
-          renderFeedsList();
-        });
-      }
-
-      const handleReconfigKey = (e) => {
-        if (e.key === 'Enter') {
-          e.preventDefault();
-          doSaveReconfig();
-        } else if (e.key === 'Escape') {
-          e.preventDefault();
-          reconfiguringFeedId = null;
-          renderFeedsList();
-        }
-      };
-      if (urlInput) urlInput.addEventListener('keydown', handleReconfigKey);
-      if (aliasInput) aliasInput.addEventListener('keydown', handleReconfigKey);
-    }
   }
 
   btnRefreshAll.addEventListener('click', async () => {
@@ -1061,7 +1035,247 @@
     }
   });
 
-  // ── Quick Add Feed ────────────────────────────────────────────────────────
+  // ── Unified URL Entry & Smart Routing ─────────────────────────────────────
+  function setActivePillValue(pills, attr, value) {
+    if (!value) return;
+    let matched = false;
+    pills.forEach((p) => {
+      const isMatch = p.dataset[attr] === value;
+      p.classList.toggle('active', isMatch);
+      if (isMatch) matched = true;
+    });
+    if (!matched && pills.length > 0) {
+      pills[0].classList.add('active');
+    }
+  }
+
+  function switchRemoteRedditTab(rtype) {
+    redditTabs.forEach((t) => t.classList.toggle('active', t.dataset.rtype === rtype));
+    redditViews.forEach((v) => {
+      v.style.display = v.id === `reddit-view-${rtype}` ? 'block' : 'none';
+    });
+  }
+
+  function openRemoteRedditBuilder(rawUrl) {
+    redditStatus.style.display = 'none';
+    document.getElementById('reddit-sub-name').value = '';
+    document.getElementById('reddit-flair-input').value = '';
+    document.getElementById('reddit-keyword-input').value = '';
+    document.getElementById('reddit-search-sub').value = '';
+    document.getElementById('reddit-search-query').value = '';
+    document.getElementById('reddit-user-name').value = '';
+    document.getElementById('reddit-direct-url').value = '';
+    document.getElementById('reddit-custom-alias').value = '';
+    document.getElementById('reddit-direct-link').checked = false;
+    setActivePillValue(redditSubSortPills, 'sort', 'hot');
+    setActivePillValue(redditSubTimePills, 'time', 'day');
+    if (redditSubTimeGroup) redditSubTimeGroup.style.display = 'none';
+    setActivePillValue(redditSearchSortPills, 'sort', 'relevance');
+    setActivePillValue(redditSearchTimePills, 'time', 'all');
+    if (redditSearchTimeGroup) redditSearchTimeGroup.style.display = 'block';
+    setActivePillValue(redditUserSortPills, 'sort', 'new');
+
+    const clean = String(rawUrl || '').trim().replace(/\.rss(?=[?#]|$)/i, '');
+    let fullUrl = clean;
+    if (!/^https?:\/\//i.test(fullUrl)) {
+      if (/^\/?(?:r|u|user)\//i.test(fullUrl)) {
+        fullUrl = 'https://www.reddit.com/' + fullUrl.replace(/^\/+/, '');
+      } else {
+        fullUrl = 'https://' + fullUrl;
+      }
+    }
+
+    try {
+      const u = new URL(fullUrl);
+      const searchMatch = u.pathname.match(/(?:\/r\/([a-zA-Z0-9_+]+))?\/search\/?/i);
+      const userMatch = u.pathname.match(/\/(?:u|user)\/([a-zA-Z0-9_-]+)/i);
+      const subMatch = u.pathname.match(/\/r\/([a-zA-Z0-9_+]+)(?:\/(hot|top|new|rising))?/i);
+
+      if (searchMatch) {
+        switchRemoteRedditTab('search');
+        const sub = searchMatch[1] || '';
+        document.getElementById('reddit-search-sub').value = sub && sub.toLowerCase() !== 'all' ? sub : '';
+        document.getElementById('reddit-search-query').value = u.searchParams.get('q') || '';
+        const sort = (u.searchParams.get('sort') || 'relevance').toLowerCase();
+        setActivePillValue(redditSearchSortPills, 'sort', sort);
+        const needsTime = sort === 'top' || sort === 'relevance';
+        if (redditSearchTimeGroup) redditSearchTimeGroup.style.display = needsTime ? 'block' : 'none';
+        const t = (u.searchParams.get('t') || 'all').toLowerCase();
+        setActivePillValue(redditSearchTimePills, 'time', t);
+      } else if (userMatch) {
+        switchRemoteRedditTab('user');
+        document.getElementById('reddit-user-name').value = userMatch[1];
+        const sort = (u.searchParams.get('sort') || 'new').toLowerCase();
+        setActivePillValue(redditUserSortPills, 'sort', sort);
+      } else if (subMatch) {
+        switchRemoteRedditTab('subreddit');
+        document.getElementById('reddit-sub-name').value = subMatch[1];
+        const sort = (subMatch[2] || 'hot').toLowerCase();
+        setActivePillValue(redditSubSortPills, 'sort', sort);
+        if (redditSubTimeGroup) redditSubTimeGroup.style.display = sort === 'top' ? 'block' : 'none';
+        const t = (u.searchParams.get('t') || 'day').toLowerCase();
+        setActivePillValue(redditSubTimePills, 'time', t);
+      } else {
+        switchRemoteRedditTab('direct');
+        document.getElementById('reddit-direct-url').value = fullUrl;
+      }
+    } catch (_) {
+      switchRemoteRedditTab('direct');
+      document.getElementById('reddit-direct-url').value = rawUrl;
+    }
+
+    showConfigPanel('mode-reddit');
+  }
+
+  function extractCleanInstagramHandle(raw) {
+    const s = String(raw || '').trim().replace(/\/+$/, '');
+    if (!s) return '';
+    const storiesMatch = s.match(/^(?:https?:\/\/)?(?:(?:www|m)\.)?instagram\.com\/stories\/([a-zA-Z0-9._]+)/i);
+    if (storiesMatch) return storiesMatch[1];
+    const profileMatch = s.match(/^(?:https?:\/\/)?(?:(?:www|m)\.)?instagram\.com\/([a-zA-Z0-9._]+)/i);
+    if (profileMatch) return profileMatch[1];
+    const prefixMatch = s.match(/^(?:ig-?stories|stories)\s*:\s*@?([a-zA-Z0-9._]+)/i);
+    if (prefixMatch) return prefixMatch[1];
+    const suffixMatch = s.match(/^@?([a-zA-Z0-9._]+)\/stories$/i);
+    if (suffixMatch) return suffixMatch[1];
+    return s.replace(/^@+/, '');
+  }
+
+  function setRemoteIgMode(mode) {
+    activeRemoteIgMode = ['posts', 'stories', 'both'].includes(mode) ? mode : 'posts';
+    document.querySelectorAll('#remote-ig-mode-group .ig-mode-card').forEach((card) => {
+      const active = card.dataset.igMode === activeRemoteIgMode;
+      card.classList.toggle('active', active);
+      card.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
+    const hint = document.getElementById('remote-ig-stories-hint');
+    if (hint) {
+      hint.style.display = (activeRemoteIgMode === 'stories' || activeRemoteIgMode === 'both') ? 'block' : 'none';
+    }
+    const aliasInput = document.getElementById('remote-ig-stories-alias');
+    if (aliasInput) {
+      if (activeRemoteIgMode === 'stories') aliasInput.placeholder = 'Leave blank for "username (Stories)"';
+      else if (activeRemoteIgMode === 'both') aliasInput.placeholder = 'Optional base name (stories adds " (Stories)")';
+      else aliasInput.placeholder = 'Leave blank for default name';
+    }
+    const submitLabel = document.querySelector('#btn-submit-ig-stories span:first-child');
+    if (submitLabel) {
+      if (activeRemoteIgMode === 'stories') submitLabel.textContent = 'Add Stories Feed';
+      else if (activeRemoteIgMode === 'both') submitLabel.textContent = 'Add Posts & Stories';
+      else submitLabel.textContent = 'Add Posts Feed';
+    }
+  }
+
+  document.querySelectorAll('#remote-ig-mode-group .ig-mode-card').forEach((card) => {
+    card.addEventListener('click', () => setRemoteIgMode(card.dataset.igMode));
+  });
+
+  function openRemoteInstagramBuilder(username, initialMode = 'posts') {
+    const userInput = document.getElementById('remote-ig-stories-username');
+    const aliasInput = document.getElementById('remote-ig-stories-alias');
+    const statusEl = document.getElementById('ig-stories-builder-status');
+    if (statusEl) statusEl.style.display = 'none';
+    if (userInput) userInput.value = username ? `@${String(username).replace(/^@+/, '')}` : '';
+    if (aliasInput) aliasInput.value = '';
+    setRemoteIgMode(initialMode || 'posts');
+    showConfigPanel('mode-ig-stories');
+  }
+
+  function openRemoteTelegramBuilder(rawUrl) {
+    const urlInput = document.getElementById('remote-telegram-url');
+    const aliasInput = document.getElementById('remote-telegram-alias');
+    const statusEl = document.getElementById('telegram-builder-status');
+    const badgeEl = document.getElementById('remote-telegram-type-badge');
+    if (statusEl) statusEl.style.display = 'none';
+    if (urlInput) urlInput.value = rawUrl || '';
+    if (aliasInput) aliasInput.value = '';
+    const isPrivate = /\/c\/|\/\+|joinchat\/|#-/i.test(rawUrl || '');
+    if (badgeEl) {
+      badgeEl.textContent = isPrivate ? 'Private' : 'Public';
+    }
+    showConfigPanel('mode-telegram');
+  }
+
+  function openRemoteCalendarBuilder(rawUrl) {
+    const urlInput = document.getElementById('remote-calendar-url');
+    const aliasInput = document.getElementById('remote-calendar-alias');
+    const statusEl = document.getElementById('calendar-builder-status');
+    if (statusEl) statusEl.style.display = 'none';
+    if (urlInput) urlInput.value = String(rawUrl || '').replace(/^calendar:/i, '').trim();
+    if (aliasInput) aliasInput.value = '';
+    showConfigPanel('mode-calendar');
+  }
+
+  async function startCustomWizardForUrl(url) {
+    customStartStatus.style.display = 'none';
+    if (customTargetUrl) customTargetUrl.value = url;
+
+    const quickBtn = document.getElementById('btn-quick-add');
+    const quickText = quickBtn?.querySelector('span:first-child');
+    const quickSpinner = quickBtn?.querySelector('.spinner');
+    const startBtn = document.getElementById('btn-custom-start');
+    const startText = startBtn?.querySelector('span:first-child');
+    const startSpinner = startBtn?.querySelector('.spinner');
+
+    if (quickBtn) quickBtn.disabled = true;
+    if (quickText) quickText.style.display = 'none';
+    if (quickSpinner) quickSpinner.style.display = 'inline-block';
+    if (startBtn) startBtn.disabled = true;
+    if (startText) startText.style.display = 'none';
+    if (startSpinner) startSpinner.style.display = 'inline-block';
+
+    try {
+      const res = await api('/api/custom-wizard/start', {
+        method: 'POST',
+        body: JSON.stringify({ url }),
+      });
+
+      activeWizardId = res.wizardId;
+
+      studioPageTitle.textContent = res.pageTitle || 'Custom Site';
+      studioPageUrl.textContent = res.pageUrl;
+      customFeedName.value = res.pageTitle || '';
+      studioScreenshot.src = res.screenshot;
+
+      if (res.candidates && res.candidates.length > 0) {
+        studioCandidatesList.innerHTML = res.candidates.map((c) => {
+          return `<button type="button" class="candidate-pill" data-sel="${escapeHtml(c.selector)}">${escapeHtml(c.selector)} (${c.count})</button>`;
+        }).join('');
+        studioCandidatesRow.style.display = 'flex';
+
+        studioCandidatesList.querySelectorAll('.candidate-pill').forEach((pill) => {
+          pill.addEventListener('click', () => {
+            selectCustomSelector(pill.dataset.sel);
+          });
+        });
+      } else {
+        studioCandidatesRow.style.display = 'none';
+      }
+
+      customStepUrl.style.display = 'none';
+      customStepInteractive.style.display = 'flex';
+      selectionDrawer.style.display = 'none';
+      touchMarker.style.display = 'none';
+      showConfigPanel('mode-custom', { hideQuick: true });
+
+      showToast('Page loaded! Tap an element to select it.');
+    } catch (err) {
+      showConfigPanel('mode-custom');
+      customStepInteractive.style.display = 'none';
+      customStepUrl.style.display = 'block';
+      customStartStatus.className = 'status-msg error';
+      customStartStatus.textContent = err.message;
+      customStartStatus.style.display = 'block';
+    } finally {
+      if (quickBtn) quickBtn.disabled = false;
+      if (quickText) quickText.style.display = 'inline';
+      if (quickSpinner) quickSpinner.style.display = 'none';
+      if (startBtn) startBtn.disabled = false;
+      if (startText) startText.style.display = 'inline';
+      if (startSpinner) startSpinner.style.display = 'none';
+    }
+  }
+
   formQuickAdd.addEventListener('submit', async (e) => {
     e.preventDefault();
     quickAddStatus.style.display = 'none';
@@ -1069,6 +1283,33 @@
     const rawUrl = quickUrlInput.value.trim();
     if (!rawUrl) return;
 
+    const intent = detectAddUrlIntent(rawUrl);
+    if (intent) {
+      if (intent.type === 'instagram') {
+        openRemoteInstagramBuilder(intent.username, intent.mode);
+        return;
+      }
+      if (intent.type === 'reddit') {
+        openRemoteRedditBuilder(rawUrl);
+        return;
+      }
+      if (intent.type === 'telegram') {
+        openRemoteTelegramBuilder(rawUrl);
+        return;
+      }
+      if (intent.type === 'calendar') {
+        openRemoteCalendarBuilder(rawUrl);
+        return;
+      }
+      if (intent.type === 'custom') {
+        const normalizedUrl = /^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
+        await startCustomWizardForUrl(normalizedUrl);
+        return;
+      }
+    }
+
+    // Direct URLs (Twitter/X, Facebook, LinkedIn, .txt, etc.)
+    closeConfigPanels();
     const btn = document.getElementById('btn-quick-add');
     const spanText = btn.querySelector('span:first-child');
     const spinner = btn.querySelector('.spinner');
@@ -1084,6 +1325,7 @@
       });
 
       quickUrlInput.value = '';
+      updateRemoteUrlBadge();
       quickAddStatus.className = 'status-msg success';
       quickAddStatus.innerHTML = `✓ Feed added! <br><code style="font-size:12px;word-break:break-all;">${escapeHtml(res.rssUrl || '')}</code>`;
       quickAddStatus.style.display = 'block';
@@ -1101,7 +1343,7 @@
     }
   });
 
-  // ── Instagram Stories Builder Logic ───────────────────────────────────────
+  // ── Unified Instagram Builder Logic (Posts, Stories, or Both) ─────────────
   const formIgStoriesAdd = document.getElementById('form-ig-stories-add');
   const igStoriesUserInput = document.getElementById('remote-ig-stories-username');
   const igStoriesAliasInput = document.getElementById('remote-ig-stories-alias');
@@ -1113,10 +1355,132 @@
       if (igStoriesBuilderStatus) igStoriesBuilderStatus.style.display = 'none';
 
       const rawUser = igStoriesUserInput ? igStoriesUserInput.value.trim() : '';
+      const cleanUser = extractCleanInstagramHandle(rawUser);
       const alias = igStoriesAliasInput ? igStoriesAliasInput.value.trim() : '';
-      if (!rawUser) return;
+      if (!cleanUser) return;
 
+      const mode = activeRemoteIgMode;
       const btn = document.getElementById('btn-submit-ig-stories');
+      const spanText = btn.querySelector('span:first-child');
+      const spinner = btn.querySelector('.spinner');
+
+      btn.disabled = true;
+      spanText.style.display = 'none';
+      spinner.style.display = 'inline-block';
+
+      try {
+        if (mode === 'posts') {
+          const res = await api('/api/feed/add', {
+            method: 'POST',
+            body: JSON.stringify({
+              targetUrl: `https://www.instagram.com/${cleanUser}/`,
+              alias: alias || undefined,
+            }),
+          });
+          quickUrlInput.value = '';
+          updateRemoteUrlBadge();
+          closeConfigPanels({ keepQuickStatus: true });
+          quickAddStatus.className = 'status-msg success';
+          quickAddStatus.innerHTML = `✓ Instagram Posts feed added!<br><code style="font-size:12px;word-break:break-all;">${escapeHtml(res.rssUrl || '')}</code>`;
+          quickAddStatus.style.display = 'block';
+          showToast('Instagram Posts feed added!');
+          loadFeeds();
+        } else if (mode === 'stories') {
+          const res = await api('/api/feed/add', {
+            method: 'POST',
+            body: JSON.stringify({
+              platform: 'instagram-stories',
+              username: cleanUser,
+              alias: alias || undefined,
+            }),
+          });
+          quickUrlInput.value = '';
+          updateRemoteUrlBadge();
+          closeConfigPanels({ keepQuickStatus: true });
+          quickAddStatus.className = 'status-msg success';
+          quickAddStatus.innerHTML = `✓ Instagram Stories feed added!<br><code style="font-size:12px;word-break:break-all;">${escapeHtml(res.rssUrl || '')}</code>`;
+          quickAddStatus.style.display = 'block';
+          showToast('Instagram Stories feed added!');
+          loadFeeds();
+        } else {
+          const urls = [];
+          const errors = [];
+          try {
+            const pRes = await api('/api/feed/add', {
+              method: 'POST',
+              body: JSON.stringify({
+                targetUrl: `https://www.instagram.com/${cleanUser}/`,
+                alias: alias || undefined,
+              }),
+            });
+            if (pRes?.rssUrl) urls.push(`Posts: ${pRes.rssUrl}`);
+          } catch (err) {
+            errors.push(`Posts: ${err.message}`);
+          }
+          try {
+            const sRes = await api('/api/feed/add', {
+              method: 'POST',
+              body: JSON.stringify({
+                platform: 'instagram-stories',
+                username: cleanUser,
+                alias: alias ? `${alias} (Stories)` : undefined,
+              }),
+            });
+            if (sRes?.rssUrl) urls.push(`Stories: ${sRes.rssUrl}`);
+          } catch (err) {
+            errors.push(`Stories: ${err.message}`);
+          }
+
+          loadFeeds();
+          if (urls.length > 0 && errors.length === 0) {
+            quickUrlInput.value = '';
+            updateRemoteUrlBadge();
+            closeConfigPanels({ keepQuickStatus: true });
+            quickAddStatus.className = 'status-msg success';
+            quickAddStatus.innerHTML = `✓ Added Posts &amp; Stories feeds!<br>${urls.map((u) => `<code style="font-size:12px;word-break:break-all;display:block;margin-top:4px;">${escapeHtml(u)}</code>`).join('')}`;
+            quickAddStatus.style.display = 'block';
+            showToast('Instagram Posts & Stories feeds added!');
+          } else if (urls.length > 0) {
+            if (igStoriesBuilderStatus) {
+              igStoriesBuilderStatus.className = 'status-msg error';
+              igStoriesBuilderStatus.textContent = `Partially added. Failed — ${errors.join('; ')}`;
+              igStoriesBuilderStatus.style.display = 'block';
+            }
+            showToast('One feed added, one failed');
+          } else {
+            throw new Error(errors.join(' | ') || 'Failed to add Instagram feeds');
+          }
+        }
+      } catch (err) {
+        if (igStoriesBuilderStatus) {
+          igStoriesBuilderStatus.className = 'status-msg error';
+          igStoriesBuilderStatus.textContent = err.message;
+          igStoriesBuilderStatus.style.display = 'block';
+        }
+      } finally {
+        btn.disabled = false;
+        spanText.style.display = 'inline';
+        spinner.style.display = 'none';
+      }
+    });
+  }
+
+  // ── Telegram Builder Logic ────────────────────────────────────────────────
+  const formTelegramAdd = document.getElementById('form-telegram-add');
+  const telegramUrlInput = document.getElementById('remote-telegram-url');
+  const telegramAliasInput = document.getElementById('remote-telegram-alias');
+  const telegramBuilderStatus = document.getElementById('telegram-builder-status');
+
+  if (formTelegramAdd) {
+    formTelegramAdd.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (telegramBuilderStatus) telegramBuilderStatus.style.display = 'none';
+
+      const rawUrl = telegramUrlInput ? telegramUrlInput.value.trim() : '';
+      const alias = telegramAliasInput ? telegramAliasInput.value.trim() : '';
+      if (!rawUrl) return;
+
+      const btn = document.getElementById('btn-submit-telegram');
       const spanText = btn.querySelector('span:first-child');
       const spinner = btn.querySelector('.spinner');
 
@@ -1128,27 +1492,25 @@
         const res = await api('/api/feed/add', {
           method: 'POST',
           body: JSON.stringify({
-            platform: 'instagram-stories',
-            username: rawUser,
+            targetUrl: rawUrl,
             alias: alias || undefined,
           }),
         });
 
-        if (igStoriesUserInput) igStoriesUserInput.value = '';
-        if (igStoriesAliasInput) igStoriesAliasInput.value = '';
-        if (igStoriesBuilderStatus) {
-          igStoriesBuilderStatus.className = 'status-msg success';
-          igStoriesBuilderStatus.innerHTML = `✓ Stories feed generated! <br><code style="font-size:12px;word-break:break-all;">${escapeHtml(res.rssUrl || '')}</code>`;
-          igStoriesBuilderStatus.style.display = 'block';
-        }
+        quickUrlInput.value = '';
+        updateRemoteUrlBadge();
+        closeConfigPanels({ keepQuickStatus: true });
+        quickAddStatus.className = 'status-msg success';
+        quickAddStatus.innerHTML = `✓ Telegram feed added!<br><code style="font-size:12px;word-break:break-all;">${escapeHtml(res.rssUrl || '')}</code>`;
+        quickAddStatus.style.display = 'block';
 
-        showToast('Instagram Stories feed added!');
+        showToast('Telegram feed added!');
         loadFeeds();
       } catch (err) {
-        if (igStoriesBuilderStatus) {
-          igStoriesBuilderStatus.className = 'status-msg error';
-          igStoriesBuilderStatus.textContent = err.message;
-          igStoriesBuilderStatus.style.display = 'block';
+        if (telegramBuilderStatus) {
+          telegramBuilderStatus.className = 'status-msg error';
+          telegramBuilderStatus.textContent = err.message;
+          telegramBuilderStatus.style.display = 'block';
         }
       } finally {
         btn.disabled = false;
@@ -1192,13 +1554,12 @@
           }),
         });
 
-        if (calendarUrlInput) calendarUrlInput.value = '';
-        if (calendarCustomAlias) calendarCustomAlias.value = '';
-        if (calendarBuilderStatus) {
-          calendarBuilderStatus.className = 'status-msg success';
-          calendarBuilderStatus.innerHTML = `✓ Calendar feed generated! <br><code style="font-size:12px;word-break:break-all;">${escapeHtml(res.rssUrl || '')}</code>`;
-          calendarBuilderStatus.style.display = 'block';
-        }
+        quickUrlInput.value = '';
+        updateRemoteUrlBadge();
+        closeConfigPanels({ keepQuickStatus: true });
+        quickAddStatus.className = 'status-msg success';
+        quickAddStatus.innerHTML = `✓ Calendar feed added!<br><code style="font-size:12px;word-break:break-all;">${escapeHtml(res.rssUrl || '')}</code>`;
+        quickAddStatus.style.display = 'block';
 
         showToast('Calendar feed added!');
         loadFeeds();
@@ -1219,12 +1580,7 @@
   // ── Reddit Builder Logic ──────────────────────────────────────────────────
   redditTabs.forEach((tab) => {
     tab.addEventListener('click', () => {
-      redditTabs.forEach((t) => t.classList.remove('active'));
-      redditViews.forEach((v) => v.style.display = 'none');
-
-      tab.classList.add('active');
-      const targetView = document.getElementById(`reddit-view-${tab.dataset.rtype}`);
-      if (targetView) targetView.style.display = 'block';
+      switchRemoteRedditTab(tab.dataset.rtype);
     });
   });
 
@@ -1343,9 +1699,12 @@
         }),
       });
 
-      redditStatus.className = 'status-msg success';
-      redditStatus.innerHTML = `✓ Reddit Feed Created! <br><code style="font-size:12px;word-break:break-all;">${escapeHtml(res.rssUrl || '')}</code>`;
-      redditStatus.style.display = 'block';
+      quickUrlInput.value = '';
+      updateRemoteUrlBadge();
+      closeConfigPanels({ keepQuickStatus: true });
+      quickAddStatus.className = 'status-msg success';
+      quickAddStatus.innerHTML = `✓ Reddit Feed Created!<br><code style="font-size:12px;word-break:break-all;">${escapeHtml(res.rssUrl || '')}</code>`;
+      quickAddStatus.style.display = 'block';
 
       showToast('Reddit feed created!');
       loadFeeds();
@@ -1361,105 +1720,11 @@
   });
 
   // ── Custom Website Studio Logic ───────────────────────────────────────────
-  function clearCustomReconfigureState() {
-    reconfigureCustomTarget = null;
-    if (customReconfigureBanner) customReconfigureBanner.style.display = 'none';
-    const confirmText = btnConfirmCustom?.querySelector('span:first-child');
-    if (confirmText) confirmText.textContent = 'Create RSS Feed';
-  }
-
-  function startCustomReconfigureUI(feed) {
-    reconfigureCustomTarget = feed;
-    if (customReconfigureBanner && customReconfigureLabel) {
-      customReconfigureLabel.textContent = `⚙️ Reconfiguring: ${feed.alias || feed.username}`;
-      customReconfigureBanner.style.display = 'flex';
-    }
-    const confirmText = btnConfirmCustom?.querySelector('span:first-child');
-    if (confirmText) confirmText.textContent = 'Save Feed Setup';
-
-    // Switch to Add Feed tab -> Custom Site mode
-    document.querySelector('[data-tab="tab-add"]')?.click();
-    document.querySelector('.mode-pill[data-mode="custom"]')?.click();
-
-    customStepInteractive.style.display = 'none';
-    customStepUrl.style.display = 'block';
-    customStartStatus.style.display = 'none';
-    if (customTargetUrl) {
-      customTargetUrl.value = feed.fullUrl || feed.url || '';
-      customTargetUrl.focus();
-      customTargetUrl.select();
-    }
-    showToast('Edit the URL if needed, then tap Load Site to re-select articles.');
-  }
-
-  if (btnCancelCustomReconfigure) {
-    btnCancelCustomReconfigure.addEventListener('click', () => {
-      clearCustomReconfigureState();
-      if (customTargetUrl) customTargetUrl.value = '';
-      document.querySelector('[data-tab="tab-feeds"]')?.click();
-    });
-  }
-
   formCustomStart.addEventListener('submit', async (e) => {
     e.preventDefault();
-    customStartStatus.style.display = 'none';
-
     const url = customTargetUrl.value.trim();
     if (!url) return;
-
-    const btn = document.getElementById('btn-custom-start');
-    const spanText = btn.querySelector('span:first-child');
-    const spinner = btn.querySelector('.spinner');
-
-    btn.disabled = true;
-    spanText.style.display = 'none';
-    spinner.style.display = 'inline-block';
-
-    try {
-      const res = await api('/api/custom-wizard/start', {
-        method: 'POST',
-        body: JSON.stringify({ url }),
-      });
-
-      activeWizardId = res.wizardId;
-
-      // Render step B
-      studioPageTitle.textContent = res.pageTitle || 'Custom Site';
-      studioPageUrl.textContent = res.pageUrl;
-      customFeedName.value = (reconfigureCustomTarget && reconfigureCustomTarget.alias) || res.pageTitle || '';
-      studioScreenshot.src = res.screenshot;
-
-      // Render candidates pills if any
-      if (res.candidates && res.candidates.length > 0) {
-        studioCandidatesList.innerHTML = res.candidates.map((c) => {
-          return `<button type="button" class="candidate-pill" data-sel="${escapeHtml(c.selector)}">${escapeHtml(c.selector)} (${c.count})</button>`;
-        }).join('');
-        studioCandidatesRow.style.display = 'flex';
-
-        studioCandidatesList.querySelectorAll('.candidate-pill').forEach((pill) => {
-          pill.addEventListener('click', () => {
-            selectCustomSelector(pill.dataset.sel);
-          });
-        });
-      } else {
-        studioCandidatesRow.style.display = 'none';
-      }
-
-      customStepUrl.style.display = 'none';
-      customStepInteractive.style.display = 'flex';
-      selectionDrawer.style.display = 'none';
-      touchMarker.style.display = 'none';
-
-      showToast('Page loaded! Tap an element to select it.');
-    } catch (err) {
-      customStartStatus.className = 'status-msg error';
-      customStartStatus.textContent = err.message;
-      customStartStatus.style.display = 'block';
-    } finally {
-      btn.disabled = false;
-      spanText.style.display = 'inline';
-      spinner.style.display = 'none';
-    }
+    await startCustomWizardForUrl(url);
   });
 
   // Handle tap on the visual screenshot
@@ -1599,7 +1864,6 @@
     if (!activeWizardId) return;
 
     const feedName = customFeedName.value.trim();
-    const isReconfiguring = Boolean(reconfigureCustomTarget);
 
     const btnText = btnConfirmCustom.querySelector('span:first-child');
     const spinner = btnConfirmCustom.querySelector('.spinner');
@@ -1614,24 +1878,25 @@
         body: JSON.stringify({
           wizardId: activeWizardId,
           feedName,
-          reconfigureUsername: isReconfiguring ? reconfigureCustomTarget.username : undefined,
         }),
       });
 
       activeWizardId = null;
-      clearCustomReconfigureState();
 
-      // Reset studio view
+      // Reset studio view and return to unified URL bar
       customStepInteractive.style.display = 'none';
-      customStepUrl.style.display = 'block';
+      customStepUrl.style.display = 'none';
       customTargetUrl.value = '';
+      quickUrlInput.value = '';
+      updateRemoteUrlBadge();
+      closeConfigPanels();
 
-      showToast(isReconfiguring ? 'Custom feed setup updated!' : 'Custom feed created successfully!');
+      showToast('Custom feed created successfully!');
 
       // Switch to Feeds tab (its click handler reloads feeds)
       document.querySelector('[data-tab="tab-feeds"]')?.click();
     } catch (err) {
-      showToast(`Failed to ${isReconfiguring ? 'update' : 'create'} feed: ${err.message}`);
+      showToast(`Failed to create feed: ${err.message}`);
     } finally {
       btnConfirmCustom.disabled = false;
       btnText.style.display = 'inline';
@@ -1649,9 +1914,9 @@
       } catch (_) {}
     }
     activeWizardId = null;
-    clearCustomReconfigureState();
     customStepInteractive.style.display = 'none';
-    customStepUrl.style.display = 'block';
+    customStepUrl.style.display = 'none';
+    closeConfigPanels();
     showToast('Cancelled setup');
   });
 
